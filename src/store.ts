@@ -592,6 +592,20 @@ const TABLE_SELECT: Record<MemoryKind, string> = {
   goal: "SELECT *, objective AS content FROM goals",
 }
 
+const SEARCH_FIELDS: Readonly<Record<MemoryKind, readonly string[]>> = {
+  requirement: ["content", "COALESCE(key,'')", "COALESCE(title,'')", "tags"],
+  preference: ["content", "COALESCE(key,'')", "category", "tags"],
+  important_info: ["content", "COALESCE(key,'')", "COALESCE(title,'')", "COALESCE(topic,'')", "tags"],
+  key_memory: ["content", "COALESCE(key,'')", "COALESCE(title,'')", "category", "tags"],
+  skill: ["content", "COALESCE(key,'')", "name", "description", "COALESCE(trigger,'')", "tags"],
+  task: ["title", "COALESCE(description,'')", "COALESCE(goal,'')", "COALESCE(key,'')", "tags"],
+  goal: ["objective", "COALESCE(title,'')", "COALESCE(key,'')", "tags"],
+}
+
+function escapeLikePattern(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_")
+}
+
 const TABLE_NAME: Record<MemoryKind, string> = {
   requirement: "requirements",
   preference: "preferences",
@@ -1540,7 +1554,7 @@ export class MemoryStore {
 
     const limit = Math.max(1, Math.min(500, query.limit ?? 50))
     const needle = query.query?.trim().toLowerCase()
-    const fetchLimit = needle ? Math.max(limit * 4, 100) : limit
+    const fetchLimit = needle ? undefined : limit
     const records: FullRecord[] = []
 
     for (const kind of kinds) {
@@ -1559,16 +1573,31 @@ export class MemoryStore {
         clauses.push("EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)")
         params.push(tag)
       }
+      if (needle) {
+        const pattern = `%${escapeLikePattern(needle)}%`
+        const fields = SEARCH_FIELDS[kind]
+        const fieldClauses = fields.map((field) => `${field} LIKE ? ESCAPE '\\'`)
+        const searchParams: unknown[] = fields.map(() => pattern)
+        if (kind === "task") {
+          fieldClauses.push(
+            `EXISTS (SELECT 1 FROM task_items WHERE task_items.list_id = task_lists.id AND task_items.title LIKE ? ESCAPE '\\')`,
+          )
+          searchParams.push(pattern)
+        }
+        clauses.push(`(${fieldClauses.join(" OR ")})`)
+        params.push(...searchParams)
+      }
       const where = clauses.length > 0 ? clauses.join(" AND ") : undefined
       records.push(...this.readRows(db, kind, where, params, fetchLimit))
     }
 
     let filtered = records
     if (needle) {
+      const lowerNeedle = needle.toLowerCase()
       filtered = records.filter((record) =>
-        `${record.content}\n${record.key ?? ""}\n${record.title ?? ""}\n${record.description ?? ""}\n${record.tags.join(",")}`
+        `${record.content}\n${record.key ?? ""}\n${record.title ?? ""}\n${record.description ?? ""}\n${record.category ?? ""}\n${record.tags.join(",")}`
           .toLowerCase()
-          .includes(needle),
+          .includes(lowerNeedle),
       )
       filtered.sort(
         (a, b) =>

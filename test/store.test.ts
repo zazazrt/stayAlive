@@ -105,6 +105,105 @@ test("memory store expands ~ in explicit database path", async () => {
   assert.ok(!store.path.split(path.sep).includes("~"))
 })
 
+test("memory store list finds matches beyond the prefetch window", () => {
+  const store = new MemoryStore(":memory:")
+  const target = store.upsert({
+    kind: "important_info",
+    content: "remember Needle-XYZ value",
+    scope: "global",
+    importance: 1,
+  })
+  for (let i = 0; i < 120; i++) {
+    store.upsert({
+      kind: "important_info",
+      content: `unrelated record number ${i}`,
+      scope: "global",
+      importance: 5,
+    })
+  }
+  const found = store.list({ kind: "important_info", scope: "global", query: "needle-xyz", limit: 10 })
+  assert.equal(found.length, 1)
+  assert.equal(found[0].id, target.id)
+  assert.equal(found[0].content, "remember Needle-XYZ value")
+  store.close()
+})
+
+test("memory store list finds task checklists by item text", () => {
+  const store = new MemoryStore(":memory:")
+  const task = store.upsert({
+    kind: "task",
+    key: "task/search-items",
+    title: "Release checklist",
+    content: "- [ ] Deploy to staging cluster\n- [x] Tag release",
+    scope: "global",
+  })
+  assert.deepEqual(
+    store.list({ kind: "task", scope: "global", query: "staging cluster", limit: 10 }).map((r) => r.id),
+    [task.id],
+  )
+  assert.deepEqual(
+    store.list({ kind: "task", scope: "global", query: "tag release", limit: 10 }).map((r) => r.id),
+    [task.id],
+  )
+  store.close()
+})
+
+test("memory store list treats LIKE wildcards literally and matches tags and CJK", () => {
+  const store = new MemoryStore(":memory:")
+  const percent = store.upsert({
+    kind: "important_info",
+    content: "coverage is 100% guaranteed",
+    scope: "global",
+  })
+  const underscore = store.upsert({
+    kind: "important_info",
+    content: "config uses snake_case_name",
+    scope: "global",
+  })
+  const tagged = store.upsert({
+    kind: "important_info",
+    content: "ordinary body",
+    tags: ["MagicTag"],
+    scope: "global",
+  })
+  const chinese = store.upsert({
+    kind: "important_info",
+    content: "记忆检索包含中文关键词",
+    scope: "global",
+  })
+  store.upsert({ kind: "important_info", content: "unrelated content", scope: "global" })
+
+  assert.deepEqual(
+    store.list({ kind: "important_info", scope: "global", query: "%", limit: 10 }).map((r) => r.id),
+    [percent.id],
+  )
+  assert.deepEqual(
+    store.list({ kind: "important_info", scope: "global", query: "_", limit: 10 }).map((r) => r.id),
+    [underscore.id],
+  )
+  assert.deepEqual(
+    store.list({ kind: "important_info", scope: "global", query: "%", limit: 10 }).map((r) => r.id),
+    [percent.id],
+  )
+  assert.deepEqual(
+    store.list({ kind: "important_info", scope: "global", query: "100%", limit: 10 }).map((r) => r.id),
+    [percent.id],
+  )
+  assert.deepEqual(
+    store.list({ kind: "important_info", scope: "global", query: "snake_case", limit: 10 }).map((r) => r.id),
+    [underscore.id],
+  )
+  assert.deepEqual(
+    store.list({ kind: "important_info", scope: "global", query: "magictag", limit: 10 }).map((r) => r.id),
+    [tagged.id],
+  )
+  assert.deepEqual(
+    store.list({ kind: "important_info", scope: "global", query: "中文关键词", limit: 10 }).map((r) => r.id),
+    [chinese.id],
+  )
+  store.close()
+})
+
 test("task list status reconciles automatically when items complete, cancel or reopen", async () => {
   const store = new MemoryStore(":memory:")
   const list = store.upsert({
