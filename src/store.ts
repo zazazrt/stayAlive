@@ -236,9 +236,15 @@ function loadSqlite(): SqliteModule {
   )
 }
 
+function expandHome(input: string): string {
+  if (input === "~") return os.homedir()
+  if (input.startsWith("~/") || input.startsWith("~\\")) return path.join(os.homedir(), input.slice(2))
+  return input
+}
+
 export function defaultDatabasePath(): string {
   const explicit = process.env.STAYALIVE_DB ?? process.env.OPENCODE_STAYALIVE_DB
-  if (explicit) return path.resolve(explicit)
+  if (explicit) return path.resolve(expandHome(explicit))
   const dataHome =
     process.env.XDG_DATA_HOME ??
     (process.platform === "linux"
@@ -616,7 +622,8 @@ export class MemoryStore {
 
   private resolvePath(input: string): string {
     if (input === ":memory:" || input.startsWith("file:")) return input
-    return path.isAbsolute(input) ? input : path.resolve(input)
+    const expanded = expandHome(input)
+    return path.isAbsolute(expanded) ? expanded : path.resolve(expanded)
   }
 
   private connection(): SqliteDatabase {

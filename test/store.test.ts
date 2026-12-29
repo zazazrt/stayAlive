@@ -97,6 +97,14 @@ test("memory store persists to a file database", async () => {
   }
 })
 
+test("memory store expands ~ in explicit database path", async () => {
+  const os = await import("node:os")
+  const path = await import("node:path")
+  const store = new MemoryStore("~/stayalive-tilde-check/memory.db")
+  assert.equal(store.path, path.join(os.homedir(), "stayalive-tilde-check", "memory.db"))
+  assert.ok(!store.path.split(path.sep).includes("~"))
+})
+
 test("task list status reconciles automatically when items complete, cancel or reopen", async () => {
   const store = new MemoryStore(":memory:")
   const list = store.upsert({
