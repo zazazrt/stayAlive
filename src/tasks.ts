@@ -21,6 +21,15 @@ export interface TaskDraft {
 
 const CHECKBOX_LINE = /^(\s*(?:[-*+]|\d+[.)])\s+)\[([ xX/~\-])\]\s+(.*\S)\s*$/
 const BULLET_LINE = /^\s*(?:[-*+]|\d+[.)])\s+(.*\S)\s*$/
+const FENCE_LINE = /^\s*(`{3,}|~{3,})(.*)$/
+
+function parseFence(line: string): { readonly char: string; readonly length: number; readonly rest: string } | null {
+  const trimmed = line.trimStart()
+  if (trimmed.startsWith("\\")) return null
+  const match = FENCE_LINE.exec(line)
+  if (!match) return null
+  return { char: match[1][0], length: match[1].length, rest: match[2] }
+}
 
 const MARKER_BY_STATUS: Record<TaskStatus, string> = {
   pending: "[ ]",
@@ -56,9 +65,29 @@ export function normalizeTaskStatus(value: unknown): TaskStatus | undefined {
 
 export function parseTaskContent(content: string): TaskItem[] {
   const items: TaskItem[] = []
-  const lines = content.split("\n")
+  const lines = content.split(/\r?\n/)
+  let fenceChar: string | null = null
+  let fenceLength = 0
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
-    const line = lines[lineIndex]
+    const line = lines[lineIndex].replace(/\r$/, "")
+    const fence = parseFence(line)
+    if (fenceChar !== null) {
+      if (
+        fence &&
+        fence.char === fenceChar &&
+        fence.length >= fenceLength &&
+        fence.rest.trim() === ""
+      ) {
+        fenceChar = null
+        fenceLength = 0
+      }
+      continue
+    }
+    if (fence && !fence.rest.startsWith(fence.char)) {
+      fenceChar = fence.char
+      fenceLength = fence.length
+      continue
+    }
     if (!line || line.trim() === "") continue
     const checkbox = CHECKBOX_LINE.exec(line)
     if (checkbox) {
@@ -80,7 +109,7 @@ export function parseTaskContent(content: string): TaskItem[] {
       })
       continue
     }
-    if (!line.startsWith("#") && !line.startsWith("```")) {
+    if (!line.startsWith("#")) {
       items.push({
         index: items.length,
         status: "pending",
@@ -109,11 +138,12 @@ export function updateTaskItem(
   if (!target) return undefined
   const nextText = patch.text !== undefined && patch.text.trim() !== "" ? patch.text.trim() : target.text
   const nextStatus = patch.status ?? target.status
-  const lines = content.split("\n")
+  const eol = content.includes("\r\n") ? "\r\n" : "\n"
+  const lines = content.split(/\r?\n/)
   const original = lines[target.lineIndex] ?? ""
   const indentMatch = /^\s*/.exec(original)?.[0] ?? ""
   lines[target.lineIndex] = `${indentMatch}- ${MARKER_BY_STATUS[nextStatus]} ${nextText}`
-  return lines.join("\n")
+  return lines.join(eol)
 }
 
 /** Appends items to an existing checklist content. */
