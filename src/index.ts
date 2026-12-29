@@ -11,14 +11,35 @@ import {
   MemorySaveInput,
   MemoryStatsInput,
   MemoryUpdateInput,
+  TaskAddInput,
+  TaskListInput,
+  TaskSetInput,
+  TaskUpdateInput,
 } from "./schemas.ts"
 import { MemoryStore, MEMORY_KINDS, type MemoryKind, type MemoryQuery, type MemoryRecord } from "./store.ts"
+import {
+  appendTaskItems,
+  normalizeTaskStatus,
+  parseTaskContent,
+  pendingTaskItems,
+  renderTaskContent,
+  updateTaskItem,
+  type TaskDraft,
+  type TaskItem,
+  type TaskStatus,
+} from "./tasks.ts"
 
 const PLUGIN_ID = "stayAlive"
 const DEFAULT_LIMIT = 20
 const DEFAULT_MAX_CHARS = 8000
 const MEMORY_MARKER = "=== stayAlive memory (long-term SQLite store) ==="
 const MEMORY_MARKER_END = "=== end stayAlive memory ==="
+
+interface TaskLoopState {
+  count: number
+  stalls: number
+  lastHash: string
+}
 
 interface Config {
   readonly dbPath?: string
@@ -28,6 +49,9 @@ interface Config {
   readonly maxInjectRecords: number
   readonly autoRelevantLimit: number
   readonly skills: boolean
+  readonly tasks: boolean
+  readonly maxTaskContinuations: number
+  readonly maxTaskStalls: number
 }
 
 function readConfig(options: Readonly<Record<string, unknown>>): Config {
@@ -62,6 +86,9 @@ function readConfig(options: Readonly<Record<string, unknown>>): Config {
     maxInjectRecords: num("maxInjectRecords", 30, 1, 200),
     autoRelevantLimit: num("autoRelevantLimit", 8, 0, 50),
     skills: bool("skills", true),
+    tasks: bool("tasks", true),
+    maxTaskContinuations: num("maxTaskContinuations", 10, 0, 100),
+    maxTaskStalls: num("maxTaskStalls", 3, 1, 20),
   }
 }
 
@@ -110,6 +137,35 @@ function asTags(value: unknown): string[] | undefined {
   if (Array.isArray(value)) return value.filter((item): item is string => typeof item === "string")
   if (typeof value === "string") return value.split(",")
   return undefined
+}
+
+function asTaskStatus(value: unknown): TaskStatus | undefined {
+  return normalizeTaskStatus(value)
+}
+
+function asTaskDrafts(value: unknown): TaskDraft[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const drafts: TaskDraft[] = []
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue
+    const record = item as Record<string, unknown>
+    const text = asString(record.text)
+    if (!text || text.trim() === "") continue
+    const status = asTaskStatus(record.status)
+    drafts.push(status ? { text: text.trim(), status } : { text: text.trim() })
+  }
+  return drafts.length > 0 ? drafts : undefined
+}
+
+function hashRecords(records: readonly MemoryRecord[]): string {
+  let value = 5381
+  const feed = (text: string) => {
+    for (let index = 0; index < text.length; index++) value = ((value << 5) + value + text.charCodeAt(index)) >>> 0
+  }
+  for (const record of records) {
+    feed(`${record.id}:${record.scope}:${record.content};`)
+  }
+  return value.toString(36)
 }
 
 function projectScopeFor(directory: string): string {
@@ -251,10 +307,17 @@ export default Plugin.define({
 
     const projectScope = projectScopeFor(ctx.location?.directory ?? process.cwd())
     const readScopes = scopesForProject(projectScope)
-    const scopeForWrite = (requested?: string): string => {
+    const sessionScopeFor = (sessionID?: string): string => (sessionID ? `session:${sessionID}` : projectScope)
+    const readScopesForSession = (sessionID?: string): string[] => {
+      const scopes = [...readScopes]
+      if (sessionID) scopes.push(`session:${sessionID}`)
+      return scopes
+    }
+    const scopeForWrite = (requested?: string, sessionID?: string): string => {
       if (!requested || requested.trim() === "") return projectScope
       const value = requested.trim()
       if (value === "project") return projectScope
+      if (value === "session") return sessionScopeFor(sessionID)
       return value
     }
 
@@ -277,7 +340,7 @@ export default Plugin.define({
             kind: asKind(input.kind) ?? "note",
             content,
             tags: asTags(input.tags),
-            scope: scopeForWrite(asString(input.scope)),
+            scope: scopeForWrite(asString(input.scope), String(context.sessionID)),
             session_id: String(context.sessionID),
             importance: asNumber(input.importance),
             pinned: asBool(input.pinned),
@@ -304,7 +367,7 @@ export default Plugin.define({
           `ordered by pinned, importance, then recency. Filter with query text (content/key/tag substring), kind, tag, scope or pinned. ` +
           `Results include full content unless include_content=false.`,
         input: MemoryListInput,
-        execute: async (rawInput): Promise<Tool.Result> => {
+        execute: async (rawInput, context): Promise<Tool.Result> => {
           const input = (rawInput ?? {}) as Record<string, unknown>
           const query: MemoryQuery = {
             query: asString(input.query),
@@ -316,7 +379,7 @@ export default Plugin.define({
           const scopeFilter = asString(input.scope)
           const records = scopeFilter
             ? store.list({ ...query, scope: scopeFilter, limit })
-            : selectRecords(store, query, readScopes, limit)
+            : selectRecords(store, query, readScopesForSession(String(context.sessionID)), limit)
           const includeContent = asBool(input.include_content) !== false
           const maxChars = asNumber(input.max_chars) ?? DEFAULT_MAX_CHARS
           const shown: MemoryRecord[] = []
@@ -362,7 +425,7 @@ export default Plugin.define({
           const query: MemoryQuery = { query: queryText, kind: asKind(input.kind) }
           const records = scopeFilter
             ? store.list({ ...query, scope: scopeFilter, limit })
-            : selectRecords(store, query, readScopes, limit)
+            : selectRecords(store, query, readScopesForSession(sessionId), limit)
           for (const record of records) store.markRead(record.id, sessionId)
           return { content: formatRecords(records, true), metadata: { count: records.length } }
         },
@@ -374,7 +437,7 @@ export default Plugin.define({
           `Update an existing long-term memory by id: content, kind, tags, scope, importance, pinned status, or its key. ` +
           `Use instead of memory_save when you know the id and want to edit in place without creating a duplicate.`,
         input: MemoryUpdateInput,
-        execute: async (rawInput): Promise<Tool.Result> => {
+        execute: async (rawInput, context): Promise<Tool.Result> => {
           const input = (rawInput ?? {}) as Record<string, unknown>
           const id = asNumber(input.id)
           if (id === undefined) throw new Error("id is required")
@@ -383,7 +446,7 @@ export default Plugin.define({
             ...("content" in input ? { content: asString(input.content) } : {}),
             ...("kind" in input ? { kind: asKind(input.kind) } : {}),
             ...("tags" in input ? { tags: asTags(input.tags) } : {}),
-            ...("scope" in input ? { scope: scopeForWrite(asString(input.scope)) } : {}),
+            ...("scope" in input ? { scope: scopeForWrite(asString(input.scope), String(context.sessionID)) } : {}),
             ...("importance" in input ? { importance: asNumber(input.importance) } : {}),
             ...("pinned" in input ? { pinned: asBool(input.pinned) } : {}),
             ...("touch" in input ? { touch: asBool(input.touch) } : {}),
@@ -433,6 +496,232 @@ export default Plugin.define({
           }
         },
       })
+
+      editor.add({
+        name: "task_list",
+        description:
+          `List structured task checklist items stored in stayAlive memory (kind="task") for this session's scope set: global, project and session:<sessionID>. ` +
+          `Each item shows its memory id, item index, status and text. Use to inspect remaining work before finishing; task_set/task_add/task_update edit these lists.`,
+        input: TaskListInput,
+        execute: async (rawInput, context): Promise<Tool.Result> => {
+          const input = (rawInput ?? {}) as Record<string, unknown>
+          const memoryId = asNumber(input.memory_id)
+          const scopeFilter = asString(input.scope)
+          const includeCompleted = asBool(input.include_completed) !== false
+          const records: MemoryRecord[] = []
+          const seenRecords = new Set<number>()
+          const pushRecord = (record: MemoryRecord) => {
+            if (record.kind !== "task") return
+            if (seenRecords.has(record.id)) return
+            seenRecords.add(record.id)
+            records.push(record)
+          }
+          if (memoryId !== undefined) {
+            const record = store.getById(Math.round(memoryId))
+            if (!record) throw new Error(`memory #${Math.round(memoryId)} not found`)
+            if (record.kind !== "task") throw new Error(`memory #${record.id} is not a task list`)
+            pushRecord(record)
+          } else if (scopeFilter) {
+            for (const record of store.list({ kind: "task", scope: scopeFilter, limit: 200 })) pushRecord(record)
+          } else {
+            for (const scope of readScopesForSession(String(context.sessionID))) {
+              for (const record of store.list({ kind: "task", scope, limit: 200 })) pushRecord(record)
+            }
+          }
+          const blocks: string[] = []
+          let pendingTotal = 0
+          let totalItems = 0
+          for (const record of records) {
+            const items = parseTaskContent(record.content)
+            totalItems += items.length
+            const shownItems = includeCompleted
+              ? items
+              : items.filter((item) => item.status === "pending" || item.status === "in_progress")
+            pendingTotal += items.filter((item) => item.status === "pending" || item.status === "in_progress").length
+            if (shownItems.length === 0) continue
+            const head = [
+              `memory #${record.id}`,
+              `key=${record.key ?? ""}`,
+              `scope=${record.scope}`,
+              record.pinned ? "pinned" : undefined,
+              `importance=${record.importance}`,
+            ]
+              .filter((part): part is string => part !== undefined && part !== "")
+              .join(" ")
+            const lines = shownItems.map(
+              (item) => `#${record.id}:${item.index} [${item.status}] ${item.text}`,
+            )
+            blocks.push(`${head}\n${lines.join("\n")}`)
+          }
+          return {
+            content:
+              blocks.length > 0
+                ? blocks.join("\n\n")
+                : includeCompleted
+                  ? "(no task lists)"
+                  : "(no pending tasks)",
+            metadata: {
+              memories: records.length,
+              items: totalItems,
+              pending: pendingTotal,
+            },
+          }
+        },
+      })
+
+      editor.add({
+        name: "task_set",
+        description:
+          `Create or replace a structured task checklist memory (kind="task") with the given ordered items and statuses. ` +
+          `Use this to record the task list for this session so stayAlive can remind you when you stop before finishing. ` +
+          `Target an existing memory via memory_id or key, otherwise a new task memory is created; omitted scope defaults to "session" for the current session.`,
+        input: TaskSetInput,
+        execute: async (rawInput, context): Promise<Tool.Result> => {
+          const input = (rawInput ?? {}) as Record<string, unknown>
+          const drafts = asTaskDrafts(input.items)
+          if (!drafts || drafts.length === 0) throw new Error("items must contain at least one task with text")
+          const content = renderTaskContent(drafts)
+          const memoryId = asNumber(input.memory_id)
+          const key = asString(input.key)?.trim()
+          const sessionId = String(context.sessionID)
+          const explicitScope = asString(input.scope)
+          const scope = explicitScope
+            ? scopeForWrite(explicitScope, sessionId)
+            : sessionScopeFor(sessionId)
+          let record: MemoryRecord | undefined
+          if (memoryId !== undefined) {
+            const existing = store.getById(Math.round(memoryId))
+            if (!existing) throw new Error(`memory #${Math.round(memoryId)} not found`)
+            record = store.update(existing.id, {
+              kind: "task",
+              content,
+              ...(explicitScope ? { scope } : {}),
+              ...("importance" in input ? { importance: asNumber(input.importance) } : {}),
+              ...("pinned" in input ? { pinned: asBool(input.pinned) } : {}),
+            })
+          } else if (key && key !== "") {
+            const existing = store.getByKey(key)
+            if (existing) {
+              record = store.update(existing.id, {
+                kind: "task",
+                content,
+                ...(explicitScope ? { scope } : {}),
+                ...("importance" in input ? { importance: asNumber(input.importance) } : {}),
+                ...("pinned" in input ? { pinned: asBool(input.pinned) } : {}),
+              })
+            } else {
+              record = store.upsert({
+                kind: "task",
+                content,
+                key,
+                scope,
+                session_id: sessionId,
+                importance: asNumber(input.importance),
+                pinned: asBool(input.pinned),
+              })
+            }
+          } else {
+            record = store.upsert({
+              kind: "task",
+              content,
+              key: null,
+              scope,
+              session_id: sessionId,
+              importance: asNumber(input.importance),
+              pinned: asBool(input.pinned),
+            })
+          }
+          if (!record) throw new Error("failed to save task list")
+          return {
+            content: `Saved task list memory #${record.id}${record.key ? ` key=${record.key}` : ""} scope=${record.scope}\n${record.content}`,
+            metadata: { id: record.id, items: drafts.length },
+          }
+        },
+      })
+
+      editor.add({
+        name: "task_add",
+        description:
+          `Append items to an existing task checklist memory, or create a new one when memory_id/key is not found. Use for incremental work items after task_set.`,
+        input: TaskAddInput,
+        execute: async (rawInput, context): Promise<Tool.Result> => {
+          const input = (rawInput ?? {}) as Record<string, unknown>
+          const drafts = asTaskDrafts(input.items)
+          if (!drafts || drafts.length === 0) throw new Error("items must contain at least one task with text")
+          const memoryId = asNumber(input.memory_id)
+          const key = asString(input.key)?.trim()
+          const sessionId = String(context.sessionID)
+          const explicitScope = asString(input.scope)
+          const scope = explicitScope ? scopeForWrite(explicitScope, sessionId) : sessionScopeFor(sessionId)
+          let existing: MemoryRecord | undefined
+          if (memoryId !== undefined) {
+            existing = store.getById(Math.round(memoryId))
+            if (!existing) throw new Error(`memory #${Math.round(memoryId)} not found`)
+          } else if (key && key !== "") {
+            existing = store.getByKey(key)
+          }
+          let record: MemoryRecord | undefined
+          if (existing) {
+            const merged = appendTaskItems(existing.content, drafts)
+            record = store.update(existing.id, {
+              kind: "task",
+              content: merged,
+              ...("importance" in input ? { importance: asNumber(input.importance) } : {}),
+              ...("pinned" in input ? { pinned: asBool(input.pinned) } : {}),
+            })
+          } else {
+            record = store.upsert({
+              kind: "task",
+              content: renderTaskContent(drafts),
+              key: key && key !== "" ? key : null,
+              scope,
+              session_id: sessionId,
+              importance: asNumber(input.importance),
+              pinned: asBool(input.pinned),
+            })
+          }
+          if (!record) throw new Error("failed to save task")
+          return {
+            content: `Task list memory #${record.id}${record.key ? ` key=${record.key}` : ""}\n${record.content}`,
+            metadata: { id: record.id },
+          }
+        },
+      })
+
+      editor.add({
+        name: "task_update",
+        description:
+          `Update one task item's status or text in a task checklist memory by memory_id and zero-based index (shown in task_list output as #memoryId:index). ` +
+          `Mark items completed only after verifying with evidence; keep the checklist accurate so stayAlive knows when work is actually finished.`,
+        input: TaskUpdateInput,
+        execute: async (rawInput): Promise<Tool.Result> => {
+          const input = (rawInput ?? {}) as Record<string, unknown>
+          const memoryId = asNumber(input.memory_id)
+          const index = asNumber(input.index)
+          if (memoryId === undefined) throw new Error("memory_id is required")
+          if (index === undefined) throw new Error("index is required")
+          const record = store.getById(Math.round(memoryId))
+          if (!record) throw new Error(`memory #${Math.round(memoryId)} not found`)
+          if (record.kind !== "task") throw new Error(`memory #${record.id} is not a task list`)
+          const status = "status" in input ? asTaskStatus(input.status) : undefined
+          const text = asString(input.text)
+          if ("status" in input && input.status !== undefined && status === undefined)
+            throw new Error(`invalid status "${String(input.status)}"`)
+          const content = updateTaskItem(record.content, Math.round(index), {
+            ...(status !== undefined ? { status } : {}),
+            ...(text !== undefined ? { text } : {}),
+          })
+          if (content === undefined) throw new Error(`task index ${Math.round(index)} not found in memory #${record.id}`)
+          const updated = store.update(record.id, { content })
+          if (!updated) throw new Error(`memory #${record.id} not found`)
+          const items = parseTaskContent(updated.content)
+          const target = items[Math.round(index)]
+          return {
+            content: `Updated task #${updated.id}:${Math.round(index)} [${target?.status ?? "pending"}] ${target?.text ?? ""}\n${updated.content}`,
+            metadata: { id: updated.id, index: Math.round(index) },
+          }
+        },
+      })
     })
 
     if (config.skills) {
@@ -468,21 +757,6 @@ export default Plugin.define({
         }
       })
 
-      await ctx.tool.hook("execute.after", async (event) => {
-        if (!event.tool.startsWith("memory_")) return
-        if (event.status !== "completed") return
-        if (
-          event.tool !== "memory_save" &&
-          event.tool !== "memory_update" &&
-          event.tool !== "memory_delete"
-        )
-          return
-        try {
-          await ctx.skill.reload()
-        } catch (error) {
-          console.warn("[stayAlive] failed to reload skills:", error)
-        }
-      })
     }
 
     await ctx.command.transform((editor) => {
@@ -494,7 +768,7 @@ export default Plugin.define({
           const pinned = store.pinnedRecords()
           const recent: MemoryRecord[] = []
           const seen = new Set<number>(pinned.map((record) => record.id))
-          for (const scope of readScopes) {
+          for (const scope of readScopesForSession(String(sessionID))) {
             for (const record of store.list({ scope, limit: DEFAULT_LIMIT })) {
               if (seen.has(record.id)) continue
               seen.add(record.id)
@@ -523,7 +797,30 @@ export default Plugin.define({
       })
     })
 
-    if (!config.inject) return () => store.close()
+    const activityBySession = new Map<string, boolean>()
+    await ctx.tool.hook("execute.after", async (event) => {
+      try {
+        activityBySession.set(String(event.sessionID), true)
+      } catch {
+        // ignore activity bookkeeping errors
+      }
+      if (!config.skills) return
+      if (event.status !== "completed") return
+      if (
+        event.tool !== "memory_save" &&
+        event.tool !== "memory_update" &&
+        event.tool !== "memory_delete" &&
+        event.tool !== "task_set" &&
+        event.tool !== "task_add" &&
+        event.tool !== "task_update"
+      )
+        return
+      try {
+        await ctx.skill.reload()
+      } catch (error) {
+        console.warn("[stayAlive] failed to reload skills:", error)
+      }
+    })
 
     const injectedSignatures = new Map<string, string>()
     const rememberSignature = (key: string, value: string): boolean => {
@@ -562,6 +859,7 @@ export default Plugin.define({
       return { pinned, relevant }
     }
 
+    if (config.inject)
     await ctx.session.hook("context", (event) => {
       try {
         const promptText = extractPromptText(event)
@@ -578,6 +876,7 @@ export default Plugin.define({
       }
     })
 
+    if (config.inject)
     await ctx.session.hook("experimental.step", (event) => {
       try {
         if (!event.first) return
@@ -598,6 +897,163 @@ export default Plugin.define({
         console.warn("[stayAlive] step injection failed:", error)
       }
     })
+
+    const taskRecordsForSession = (sessionId: string): MemoryRecord[] => {
+      const records: MemoryRecord[] = []
+      const seen = new Set<number>()
+      for (const scope of readScopesForSession(sessionId)) {
+        for (const record of store.list({ kind: "task", scope, limit: 200 })) {
+          if (seen.has(record.id)) continue
+          seen.add(record.id)
+          records.push(record)
+        }
+      }
+      return records.sort((a, b) => sortScore(b) - sortScore(a))
+    }
+
+    const pendingTaskBlocks = (
+      sessionId: string,
+    ): { record: MemoryRecord; items: TaskItem[] }[] => {
+      const blocks: { record: MemoryRecord; items: TaskItem[] }[] = []
+      for (const record of taskRecordsForSession(sessionId)) {
+        const items = pendingTaskItems(record.content)
+        if (items.length > 0) blocks.push({ record, items })
+      }
+      return blocks
+    }
+
+    const taskHash = (blocks: readonly { record: MemoryRecord; items: TaskItem[] }[]): string =>
+      hashRecords(blocks.map((block) => block.record))
+
+    const buildTaskReminder = (
+      blocks: readonly { record: MemoryRecord; items: TaskItem[] }[],
+      state: TaskLoopState,
+    ): string => {
+      const lines: string[] = [
+        "=== stayAlive task reminder ===",
+        "You ended your turn, but your stayAlive task checklist still contains unfinished items:",
+        "",
+      ]
+      for (const block of blocks) {
+        const head = [
+          `memory #${block.record.id}`,
+          block.record.key ? `key=${block.record.key}` : undefined,
+          `scope=${block.record.scope}`,
+        ]
+          .filter(Boolean)
+          .join(" ")
+        lines.push(head)
+        for (const item of block.items) lines.push(`- #${block.record.id}:${item.index} [${item.status}] ${item.text}`)
+        lines.push("")
+      }
+      lines.push(
+        "These items are still pending in long-term memory. Continue working on them now using your currently configured model and tools; do not claim completion without evidence.",
+        "Verify each item with tests, command output or file contents before marking it completed with task_update(status=\"completed\") or by updating its checklist in memory_update.",
+        `If an item is blocked on the user, state exactly what you need instead of marking it done. This is continuation ${state.count}/${config.maxTaskContinuations}.`,
+        "=== end stayAlive task reminder ===",
+      )
+      return lines.join("\n")
+    }
+
+    const loopStateKey = (sessionId: string): string => `stayAlive.taskLoop:${sessionId}`
+
+    const readLoopState = async (sessionId: string): Promise<TaskLoopState | undefined> => {
+      try {
+        const raw = await ctx.storage.get(loopStateKey(sessionId))
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined
+        const record = raw as Record<string, unknown>
+        const count = asNumber(record.count)
+        const stalls = asNumber(record.stalls)
+        const lastHash = asString(record.lastHash)
+        if (count === undefined || stalls === undefined || lastHash === undefined) return undefined
+        return { count: Math.max(0, Math.round(count)), stalls: Math.max(0, Math.round(stalls)), lastHash }
+      } catch {
+        return undefined
+      }
+    }
+
+    const writeLoopState = async (sessionId: string, state: TaskLoopState): Promise<void> => {
+      try {
+        await ctx.storage.set(loopStateKey(sessionId), {
+          count: state.count,
+          stalls: state.stalls,
+          lastHash: state.lastHash,
+        })
+      } catch {
+        // task loop bookkeeping is best-effort; SQLite remains authoritative for tasks
+      }
+    }
+
+    const clearLoopState = async (sessionId: string): Promise<void> => {
+      activityBySession.delete(sessionId)
+      try {
+        await ctx.storage.remove(loopStateKey(sessionId))
+      } catch {
+        // ignore
+      }
+    }
+
+    if (config.tasks && config.maxTaskContinuations > 0) {
+      await ctx.session.hook("prompt", async (event) => {
+        await clearLoopState(String(event.sessionID))
+      })
+
+      await ctx.session.hook("experimental.idle", async (event) => {
+        try {
+          const sessionId = String(event.sessionID)
+          const background = Array.isArray(event.background) ? event.background : []
+          if (background.length > 0) return
+          const info = await ctx.session.get({ sessionID: sessionId }).catch(() => undefined)
+          const sessionRecord = info as unknown as { parentID?: unknown; fork?: unknown } | undefined
+          if (sessionRecord?.parentID !== undefined && sessionRecord.parentID !== null) return
+          if (sessionRecord?.fork !== undefined && sessionRecord.fork !== null) return
+          const blocks = pendingTaskBlocks(sessionId)
+          const previous = await readLoopState(sessionId)
+          const hadActivity = activityBySession.get(sessionId) === true
+          activityBySession.delete(sessionId)
+
+          if (blocks.length === 0) {
+            if (previous) await clearLoopState(sessionId)
+            return
+          }
+
+          const hash = taskHash(blocks)
+          const state: TaskLoopState = previous ? { ...previous } : { count: 0, stalls: 0, lastHash: hash }
+          const progressed = previous === undefined || hadActivity || previous.lastHash !== hash
+          if (previous !== undefined && !progressed) state.stalls += 1
+          if (previous !== undefined && progressed) state.stalls = 0
+          state.lastHash = hash
+
+          if (
+            state.count >= config.maxTaskContinuations ||
+            state.stalls >= config.maxTaskStalls
+          ) {
+            await writeLoopState(sessionId, state)
+            console.warn(
+              `[stayAlive] stopped task continuation for session ${sessionId}: count=${state.count} stalls=${state.stalls}`,
+            )
+            return
+          }
+
+          state.count += 1
+          await writeLoopState(sessionId, state)
+          activityBySession.delete(sessionId)
+          await ctx.session.synthetic({
+            sessionID: sessionId,
+            text: buildTaskReminder(blocks, state),
+            description: "stayAlive task reminder",
+            metadata: {
+              source: PLUGIN_ID,
+              taskReminder: true,
+              continuation: state.count,
+              pendingTasks: blocks.reduce((total, block) => total + block.items.length, 0),
+            },
+          })
+        } catch (error) {
+          console.warn("[stayAlive] task continuation failed:", error)
+        }
+      })
+    }
 
     return () => {
       store.close()

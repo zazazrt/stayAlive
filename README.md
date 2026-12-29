@@ -9,6 +9,7 @@ Long-term memory for [OpenCode](https://opencode.ai) agents backed by SQLite. Ag
 - **Dynamic context injection** — pinned memories plus keyword-relevant memories are injected into the primary session context on every request, and into the first step of each execution (`experimental.step`).
 - **Scoped memories** — `global` scope is shared across projects; writes default to `project:<location directory>` so project knowledge does not leak into other projects.
 - **Skills from memory** — memories saved with `kind: "skill"` are registered dynamically as OpenCode skills (`stayalive-memory-*`) so the model can invoke them like any other skill.
+- **Task completion watchdog** — structured task checklists (`kind: "task"`) are stored in SQLite; when a root session goes idle while unfinished tasks remain, stayAlive sends a continuation directive through OpenCode's synthetic input so the session keeps working with its currently configured model and agent.
 - **Slash command** — `/memory` summarizes what stayAlive remembers for the current project.
 - **No external services** — one database file; optionally point it anywhere with `dbPath` or `STAYALIVE_DB`.
 
@@ -79,16 +80,20 @@ Memories are never injected for title generation, compaction or other auxiliary 
 | `memory_update` | Update fields of an existing memory by `id` in place. |
 | `memory_delete` | Delete a memory by `id` or `key`. |
 | `memory_stats` | Show database path, totals, pinned count, counts by kind/scope, bytes. |
+| `task_list` | Show structured checklist items from task memories across global/project/session scopes (`#memoryId:index [status] text`), optionally hide completed items. |
+| `task_set` | Create or replace a task checklist memory with ordered items and statuses (`pending`, `in_progress`, `completed`, `cancelled`). Target via `memory_id` or `key`; new lists default to scope `session:<sessionID>`. |
+| `task_add` | Append task items to an existing checklist memory or create one when no `memory_id`/`key` exists. |
+| `task_update` | Update one item's status or text by `memory_id` and zero-based `index`. |
 
 ### Memory record fields
 
 | Field | Meaning |
 | --- | --- |
-| `kind` | `fact`, `preference`, `requirement`, `skill`, `decision`, `note` (default `note`). |
+| `kind` | `fact`, `preference`, `requirement`, `skill`, `decision`, `task`, `note` (default `note`). Task memories hold Markdown checklists (`- [ ]`, `- [/]`, `- [x]`, `- [-]`) parsed into structured items. |
 | `content` | Self-contained memory text; written so future sessions can act on it without the original conversation. |
 | `key` | Optional unique stable key (`user/prefers-chinese`, `project/build-cmd`, `skill/deploy`). Saving with an existing key updates that record instead of creating a duplicate. |
 | `tags` | Lowercase keywords normalized from strings or comma lists. |
-| `scope` | `global`, `project:<name>` or any custom string. Writes default to `project:<location directory>`; listing defaults to the current project scopes plus `global`. |
+| `scope` | `global`, `project:<name>`, `session:<sessionID>` or any custom string. Memory writes default to `project:<location directory>`; task-list writes default to `session:<current session>`; listing defaults to the current project scopes plus `global`, and tool calls also include the current session scope. |
 | `importance` | Integer 1–5 (default 3). Higher-ranked results inject/list first. |
 | `pinned` | Always injected into context. Use only for standing rules and critical requirements. |
 
@@ -100,6 +105,35 @@ Saving a memory with `kind: "skill"` exposes it as an OpenCode skill whose conte
 - Skill path: `skill://<id>`.
 - Description: first line of the content prefixed with `[stayAlive memory #<id>]`.
 - Skills are re-registered whenever a memory tool changes data (`tool.execute.after` triggers `skill.reload()`).
+
+## Task completion watchdog
+
+Task lists are stored like any other memory (`kind: "task"`) but rendered as structured checklists:
+
+```markdown
+- [x] Write the implementation
+- [/] Run the test suite
+- [ ] Update README
+```
+
+Parsed statuses: `[ ]` / bullet lines are `pending`, `[/]` or `[~]` is `in_progress`, `[x]` is `completed`, `[-]` is `cancelled`. Use `task_set`, `task_add` and `task_update`, or edit the checklist through `memory_update`.
+
+When a root session goes idle (`experimental.idle` hook fires after model work finishes with nothing pending):
+
+1. stayAlive collects unfinished (`pending` or `in_progress`) items from task memories visible to the session (`global`, current project scopes and `session:<sessionID>`).
+2. If none remain, the loop state for the session is cleared.
+3. If unfinished items exist and the session has no background work (`shell`, `subagent`, `codemode`, `image`, `video`), stayAlive sends a continuation directive with `ctx.session.synthetic({ sessionID, text, metadata })`.
+
+Because `session.synthetic` injects input into the same session inbox that wakes OpenCode's own runner, the continuation is processed with the session's **currently selected model and agent configuration**. stayAlive never calls `generate()` or switches models itself.
+
+Loop safety:
+
+- Progress is detected when any tool executes for that session or when pending task content/hash changes between reminders.
+- `maxTaskContinuations` caps total reminders per session execution cycle (default `10`).
+- `maxTaskStalls` stops reminders after consecutive idle rounds without progress (default `3`).
+- `prompt` hook resets the loop state on every new user prompt.
+- `session:<sessionID>` task lists are isolated per session; child/subagent sessions (`parentID`) and forked sessions are ignored so reminders are only driven from root sessions.
+- Manual stop/interrupt does not trigger the idle hook, so the watchdog only prompts after successful turns.
 
 ## Slash command
 
@@ -180,11 +214,12 @@ Source layout:
 
 ```
 src/
-├── index.ts     plugin setup: tools, hooks, command, skill synthesis
+├── index.ts     plugin setup: tools, hooks, command, skill synthesis, task watchdog
 ├── store.ts     SQLite MemoryStore (schema, CRUD, search, stats)
+├── tasks.ts     checklist parsing/rendering and item updates
 ├── format.ts    context injection block builder and record formatting
-└── schemas.ts   JSON Schemas for each tool's input
+└── schemas.ts   JSON Schemas for every tool's input
 test/
 ├── store.test.ts    SQLite lifecycle, search, injection budget, file persistence
-└── plugin.test.ts   plugin wiring, context/step injection, skill registration
+└── plugin.test.ts   plugin wiring, context/step injection, skill and task-loop behavior
 ```

@@ -6,6 +6,7 @@ export const MemoryKindValues = [
   "requirement",
   "skill",
   "decision",
+  "task",
   "note",
 ] as const
 

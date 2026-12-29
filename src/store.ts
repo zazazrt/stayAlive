@@ -9,6 +9,7 @@ export type MemoryKind =
   | "requirement"
   | "skill"
   | "decision"
+  | "task"
   | "note"
 
 export const MEMORY_KINDS: readonly MemoryKind[] = [
@@ -17,6 +18,7 @@ export const MEMORY_KINDS: readonly MemoryKind[] = [
   "requirement",
   "skill",
   "decision",
+  "task",
   "note",
 ]
 

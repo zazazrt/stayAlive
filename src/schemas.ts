@@ -6,7 +6,7 @@ const kindSchema: JsonSchema = {
   type: "string",
   enum: [...MemoryKindValues],
   description:
-    "Category of the memory: fact (durable knowledge), preference (user/team style), requirement (rules and constraints), skill (how-to/sop), decision (chosen approach), note (anything else).",
+    "Category of the memory: fact (durable knowledge), preference (user/team style), requirement (rules and constraints), skill (how-to/sop), decision (chosen approach), task (a checklist of work items), note (anything else).",
 }
 
 export const MemorySaveInput: JsonSchema = {
@@ -125,4 +125,116 @@ export const MemoryStatsInput: JsonSchema = {
   type: "object",
   additionalProperties: false,
   properties: {},
+}
+
+const taskStatusSchema: JsonSchema = {
+  type: "string",
+  enum: ["pending", "in_progress", "completed", "cancelled"],
+  description: "Task status: pending (todo), in_progress, completed (done), cancelled.",
+}
+
+const taskItemSchema: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["text"],
+  properties: {
+    text: { type: "string", minLength: 1, description: "Task item description." },
+    status: taskStatusSchema,
+  },
+}
+
+export const TaskListInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    memory_id: {
+      type: "integer",
+      minimum: 1,
+      description: "Only show items from this task memory id.",
+    },
+    scope: {
+      type: "string",
+      description:
+        "Only task memories with exactly this scope. Without it, includes global, current project and current session task lists.",
+    },
+    include_completed: {
+      type: "boolean",
+      description: "Also show completed and cancelled items. Defaults to true.",
+    },
+  },
+}
+
+export const TaskSetInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["items"],
+  properties: {
+    items: {
+      type: "array",
+      items: taskItemSchema,
+      description: "Complete ordered task list for this memory; replaces existing items.",
+    },
+    memory_id: {
+      type: "integer",
+      minimum: 1,
+      description: "Existing task memory id to rewrite.",
+    },
+    key: {
+      type: "string",
+      description:
+        "Stable task-list key (for example 'task/release-v2'). When neither memory_id nor key exists, creates a new task memory under this key.",
+    },
+    scope: {
+      type: "string",
+      description:
+        "Scope for a newly created list: 'global', 'project', or 'session'. Defaults to 'session:<current session>' when omitted for tasks.",
+    },
+    importance: { type: "integer", minimum: 1, maximum: 5 },
+    pinned: {
+      type: "boolean",
+      description: "Pin the task list into every session context.",
+    },
+  },
+}
+
+export const TaskAddInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["items"],
+  properties: {
+    items: {
+      type: "array",
+      items: taskItemSchema,
+      description: "Items to append to an existing task list.",
+    },
+    memory_id: { type: "integer", minimum: 1, description: "Task memory id to append to." },
+    key: {
+      type: "string",
+      description:
+        "Task memory key to append to; creates a new task memory when no memory with this key exists.",
+    },
+    scope: {
+      type: "string",
+      description:
+        "Scope used when creating a new task memory ('global', 'project', or 'session'). Defaults to current session scope.",
+    },
+    importance: { type: "integer", minimum: 1, maximum: 5 },
+    pinned: { type: "boolean" },
+  },
+}
+
+export const TaskUpdateInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["memory_id", "index"],
+  properties: {
+    memory_id: { type: "integer", minimum: 1, description: "Task memory id." },
+    index: {
+      type: "integer",
+      minimum: 0,
+      description: "Zero-based item index as shown by task_list.",
+    },
+    status: taskStatusSchema,
+    text: { type: "string", minLength: 1, description: "Replacement item text." },
+  },
 }
