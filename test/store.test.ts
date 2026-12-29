@@ -204,6 +204,100 @@ test("memory store list treats LIKE wildcards literally and matches tags and CJK
   store.close()
 })
 
+test("memory store caches prepared statements per connection and clears them on close/reopen", async () => {
+  const fs = await import("node:fs/promises")
+  const os = await import("node:os")
+  const path = await import("node:path")
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stayalive-cache-"))
+  const file = path.join(dir, "memory.db")
+  interface CachedStats {
+    statements: Map<string, unknown>
+  }
+  const cachedSize = (store: MemoryStore): number =>
+    (store as unknown as CachedStats).statements.size ?? 0
+  try {
+    const store = new MemoryStore(file)
+    const task = store.upsert({
+      kind: "task",
+      key: "task/cache-checklist",
+      title: "Cached checklist",
+      content: "- [ ] First\n- [x] Second",
+      scope: "global",
+    })
+    const note = store.upsert({
+      kind: "key_memory",
+      key: "memory/cached-note",
+      content: "cached note",
+      scope: "global",
+      importance: 4,
+    })
+
+    store.list({ scope: "global", limit: 10 })
+    store.getById(task.id)
+    store.stats()
+    const sizeAfterWarmup = cachedSize(store)
+    assert.ok(sizeAfterWarmup > 0)
+    for (let i = 0; i < 5; i++) {
+      const listA = store.list({ scope: "global", limit: 10 })
+      const listB = store.list({ scope: "global", limit: 10 })
+      assert.deepEqual(
+        listA.map((r) => r.id).sort((a, b) => a - b),
+        listB.map((r) => r.id).sort((a, b) => a - b),
+      )
+      assert.equal(listA.length, 2)
+      const getTaskA = store.getById(task.id)
+      const getTaskB = store.getById(task.id)
+      assert.deepEqual(getTaskA?.content, getTaskB?.content)
+      assert.match(getTaskA?.content ?? "", /\[ \] First/)
+      assert.match(getTaskA?.content ?? "", /\[x\] Second/)
+      assert.deepEqual(store.stats(), store.stats())
+      assert.equal(cachedSize(store), sizeAfterWarmup, "repeated calls must reuse cached statements")
+    }
+
+    const listA = store.list({ scope: "global", limit: 10 })
+    ;(listA[0].tags as string[]).push("mutated")
+    const listC = store.list({ scope: "global", limit: 10 })
+    assert.ok(listC.every((record) => !record.tags.includes("mutated")), "list results must not share cached state")
+
+    // Repeated updates through transaction-scoped cached statements.
+    const updated = store.update(task.id, { content: "- [x] First\n- [x] Second", tags: ["fresh"] })
+    assert.equal(updated?.status, "completed")
+    assert.deepEqual(updated?.tags, ["fresh"])
+    assert.match(store.getById(task.id)?.content ?? "", /\[x\] First/)
+    assert.equal(store.stats().total, 2)
+
+    // Upsert by existing key exercises cached update statements too.
+    const upserted = store.upsert({ key: note.key ?? "", kind: "key_memory", content: "cached note updated", scope: "global" })
+    assert.equal(upserted.id, note.id)
+    assert.equal(store.getById(note.id)?.content, "cached note updated")
+
+    store.close()
+    assert.equal(cachedSize(store), 0, "close must clear cached statements")
+    store.close() // closing twice must be safe
+
+    // Reopen the same file: cache is rebuilt for the new connection and data persists.
+    const reopened = new MemoryStore(file)
+    assert.equal(reopened.stats().total, 2)
+    const reopenedSizeAfterStats = cachedSize(reopened)
+    assert.ok(reopenedSizeAfterStats > 0)
+    assert.equal(reopened.stats().total, 2)
+    assert.equal(cachedSize(reopened), reopenedSizeAfterStats)
+    const reopenedTask = reopened.getById(task.id)
+    assert.equal(reopenedTask?.status, "completed")
+    assert.match(reopenedTask?.content ?? "", /\[x\] First/)
+    assert.equal(reopened.getById(note.id)?.content, "cached note updated")
+    assert.equal(reopened.list({ scope: "global", limit: 10 }).length, 2)
+
+    const reopenedTaskUpdate = reopened.update(task.id, { content: "- [ ] First\n- [x] Second" })
+    assert.equal(reopenedTaskUpdate?.status, "active")
+    assert.match(reopened.getById(task.id)?.content ?? "", /\[ \] First/)
+    reopened.close()
+    assert.equal(cachedSize(reopened), 0)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
 test("task list status reconciles automatically when items complete, cancel or reopen", async () => {
   const store = new MemoryStore(":memory:")
   const list = store.upsert({

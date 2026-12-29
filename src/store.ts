@@ -629,6 +629,7 @@ const TABLE_ORDER: Record<MemoryKind, string> = {
 export class MemoryStore {
   readonly path: string
   private db: SqliteDatabase | undefined
+  private statements: Map<string, SqliteStatement> = new Map()
 
   constructor(databasePath?: string) {
     this.path = databasePath && databasePath.length > 0 ? this.resolvePath(databasePath) : defaultDatabasePath()
@@ -646,22 +647,57 @@ export class MemoryStore {
     const isMemory = this.path === ":memory:" || this.path.startsWith("file:")
     if (!isMemory) mkdirSync(path.dirname(this.path), { recursive: true })
     const db = new sqlite.DatabaseSync(this.path)
-    db.exec("PRAGMA foreign_keys = ON")
-    db.exec("PRAGMA busy_timeout = 5000")
-    if (!isMemory) db.exec("PRAGMA journal_mode = WAL")
-    db.exec(CREATE_META)
-    db.exec(CREATE_CORE_SCHEMA)
-    this.migrateLegacy(db)
-    db.exec(CREATE_READS_SCHEMA)
-    const current = db.prepare("SELECT value FROM meta WHERE key = ?").get("schema_version")
-    const version = current ? Number(String(current.value ?? "0")) : 0
-    if (!current || version < SCHEMA_VERSION) {
-      db.prepare(
-        "INSERT INTO meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-      ).run(String(SCHEMA_VERSION))
+    try {
+      db.exec("PRAGMA foreign_keys = ON")
+      db.exec("PRAGMA busy_timeout = 5000")
+      if (!isMemory) db.exec("PRAGMA journal_mode = WAL")
+      db.exec(CREATE_META)
+      db.exec(CREATE_CORE_SCHEMA)
+      this.migrateLegacy(db)
+      db.exec(CREATE_READS_SCHEMA)
+      const current = db.prepare("SELECT value FROM meta WHERE key = ?").get("schema_version")
+      const version = current ? Number(String(current.value ?? "0")) : 0
+      if (!current || version < SCHEMA_VERSION) {
+        db.prepare(
+          "INSERT INTO meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        ).run(String(SCHEMA_VERSION))
+      }
+    } catch (error) {
+      try {
+        db.close()
+      } catch {
+        // ignore close failures during failed initialization
+      }
+      throw error
     }
     this.db = db
+    this.statements = new Map()
     return db
+  }
+
+  private cachedStatement(db: SqliteDatabase, sql: string): SqliteStatement {
+    let statement = this.statements.get(sql)
+    if (!statement) {
+      statement = db.prepare(sql)
+      this.statements.set(sql, statement)
+    }
+    return statement
+  }
+
+  private queryAll(db: SqliteDatabase, sql: string, ...params: unknown[]): Record<string, unknown>[] {
+    return this.cachedStatement(db, sql).all(...params)
+  }
+
+  private queryGet(db: SqliteDatabase, sql: string, ...params: unknown[]): Record<string, unknown> | undefined {
+    return this.cachedStatement(db, sql).get(...params)
+  }
+
+  private execute(
+    db: SqliteDatabase,
+    sql: string,
+    ...params: unknown[]
+  ): { changes?: number; lastInsertRowid?: number | bigint } {
+    return this.cachedStatement(db, sql).run(...params)
   }
 
   private transaction<T>(fn: () => T): T {
@@ -719,6 +755,8 @@ export class MemoryStore {
         ).run(memoryId, String(read.session_id), Number(read.read_at))
       }
     }
+    // Statements are cached per connection; migrations rewrite tables so drop any cached ones first.
+    this.statements.clear()
     db.exec("BEGIN IMMEDIATE")
     try {
       migrate()
@@ -726,6 +764,8 @@ export class MemoryStore {
     } catch (error) {
       db.exec("ROLLBACK")
       throw error
+    } finally {
+      this.statements.clear()
     }
   }
 
@@ -789,11 +829,15 @@ export class MemoryStore {
   }
 
   close(): void {
-    if (!this.db) return
+    if (!this.db) {
+      this.statements.clear()
+      return
+    }
     try {
       this.db.close()
     } finally {
       this.db = undefined
+      this.statements.clear()
     }
   }
 
@@ -802,9 +846,11 @@ export class MemoryStore {
     let items: TaskRowItem[] | undefined
     let content = String(row.content ?? "")
     if (kind === "task") {
-      const itemRows = db
-        .prepare("SELECT position, title, status, notes FROM task_items WHERE list_id = ? ORDER BY position ASC")
-        .all(Number(row.id)) as Record<string, unknown>[]
+      const itemRows = this.queryAll(
+        db,
+        "SELECT position, title, status, notes FROM task_items WHERE list_id = ? ORDER BY position ASC",
+        Number(row.id),
+      )
       items = itemRows.map((itemRow) => ({
         position: Number(itemRow.position ?? 0),
         title: String(itemRow.title ?? ""),
@@ -843,7 +889,7 @@ export class MemoryStore {
   private readRows(db: SqliteDatabase, kind: MemoryKind, where?: string, params?: unknown[], limit?: number): FullRecord[] {
     const sqlBase = `${TABLE_SELECT[kind]}${where ? ` WHERE ${where}` : ""} ORDER BY pinned DESC, ${TABLE_ORDER[kind]} DESC, updated_at DESC${limit !== undefined ? " LIMIT ?" : ""}`
     const finalParams = limit !== undefined ? [...(params ?? []), limit] : [...(params ?? [])]
-    const rows = db.prepare(sqlBase).all(...finalParams) as Record<string, unknown>[]
+    const rows = this.queryAll(db, sqlBase, ...finalParams)
     return rows.map((row) => this.rowToFull(db, kind, row))
   }
 
@@ -851,10 +897,10 @@ export class MemoryStore {
     const tags = JSON.stringify(record.tags)
     switch (record.kind) {
       case "requirement":
-        db.prepare(
+        this.execute(
+          db,
           `INSERT INTO requirements(id,key,title,content,priority,status,scope,tags,session_id,pinned,source,created_at,updated_at,last_read_at,read_count)
            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        ).run(
           record.id,
           record.key,
           record.title,
@@ -873,10 +919,10 @@ export class MemoryStore {
         )
         return
       case "preference":
-        db.prepare(
+        this.execute(
+          db,
           `INSERT INTO preferences(id,key,content,category,strength,scope,tags,session_id,pinned,source,created_at,updated_at,last_read_at,read_count)
            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        ).run(
           record.id,
           record.key,
           record.content,
@@ -894,10 +940,10 @@ export class MemoryStore {
         )
         return
       case "important_info":
-        db.prepare(
+        this.execute(
+          db,
           `INSERT INTO important_info(id,key,title,topic,content,importance,scope,tags,session_id,pinned,source,created_at,updated_at,last_read_at,read_count)
            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        ).run(
           record.id,
           record.key,
           record.title,
@@ -916,10 +962,10 @@ export class MemoryStore {
         )
         return
       case "key_memory":
-        db.prepare(
+        this.execute(
+          db,
           `INSERT INTO key_memories(id,key,title,content,category,importance,scope,tags,session_id,pinned,source,created_at,updated_at,last_read_at,read_count)
            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        ).run(
           record.id,
           record.key,
           record.title,
@@ -938,10 +984,10 @@ export class MemoryStore {
         )
         return
       case "skill":
-        db.prepare(
+        this.execute(
+          db,
           `INSERT INTO skills(id,key,name,description,content,trigger,importance,scope,tags,session_id,pinned,source,created_at,updated_at,last_read_at,read_count)
            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        ).run(
           record.id,
           record.key,
           record.title ?? deriveSkillName(record.key, record.content),
@@ -961,10 +1007,10 @@ export class MemoryStore {
         )
         return
       case "task":
-        db.prepare(
+        this.execute(
+          db,
           `INSERT INTO task_lists(id,key,title,description,goal,status,priority,scope,tags,session_id,pinned,source,created_at,updated_at,completed_at,last_read_at,read_count)
            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        ).run(
           record.id,
           record.key,
           record.title ?? record.key ?? `Task list ${record.id}`,
@@ -986,10 +1032,10 @@ export class MemoryStore {
         this.saveTaskItems(db, record.id, record.readItems ?? this.taskItemsFromContent(record.content), record.created_at)
         return
       case "goal":
-        db.prepare(
+        this.execute(
+          db,
           `INSERT INTO goals(id,key,title,objective,status,priority,scope,tags,session_id,pinned,source,created_at,updated_at,completed_at,last_read_at,read_count)
            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        ).run(
           record.id,
           record.key,
           record.title,
@@ -1015,9 +1061,9 @@ export class MemoryStore {
     const tags = JSON.stringify(record.tags)
     switch (record.kind) {
       case "requirement":
-        db.prepare(
+        this.execute(
+          db,
           `UPDATE requirements SET key=?,title=?,content=?,priority=?,status=?,scope=?,tags=?,session_id=?,pinned=?,source=?,created_at=?,updated_at=?,last_read_at=?,read_count=? WHERE id=?`,
-        ).run(
           record.key,
           record.title,
           record.content,
@@ -1036,9 +1082,9 @@ export class MemoryStore {
         )
         return
       case "preference":
-        db.prepare(
+        this.execute(
+          db,
           `UPDATE preferences SET key=?,content=?,category=?,strength=?,scope=?,tags=?,session_id=?,pinned=?,source=?,created_at=?,updated_at=?,last_read_at=?,read_count=? WHERE id=?`,
-        ).run(
           record.key,
           record.content,
           record.category ?? "general",
@@ -1056,9 +1102,9 @@ export class MemoryStore {
         )
         return
       case "important_info":
-        db.prepare(
+        this.execute(
+          db,
           `UPDATE important_info SET key=?,title=?,topic=?,content=?,importance=?,scope=?,tags=?,session_id=?,pinned=?,source=?,created_at=?,updated_at=?,last_read_at=?,read_count=? WHERE id=?`,
-        ).run(
           record.key,
           record.title,
           record.topic,
@@ -1077,9 +1123,9 @@ export class MemoryStore {
         )
         return
       case "key_memory":
-        db.prepare(
+        this.execute(
+          db,
           `UPDATE key_memories SET key=?,title=?,content=?,category=?,importance=?,scope=?,tags=?,session_id=?,pinned=?,source=?,created_at=?,updated_at=?,last_read_at=?,read_count=? WHERE id=?`,
-        ).run(
           record.key,
           record.title,
           record.content,
@@ -1098,9 +1144,9 @@ export class MemoryStore {
         )
         return
       case "skill":
-        db.prepare(
+        this.execute(
+          db,
           `UPDATE skills SET key=?,name=?,description=?,content=?,trigger=?,importance=?,scope=?,tags=?,session_id=?,pinned=?,source=?,created_at=?,updated_at=?,last_read_at=?,read_count=? WHERE id=?`,
-        ).run(
           record.key,
           record.title ?? deriveSkillName(record.key, record.content),
           record.description ?? deriveSkillDescription(record.content),
@@ -1120,9 +1166,9 @@ export class MemoryStore {
         )
         return
       case "task":
-        db.prepare(
+        this.execute(
+          db,
           `UPDATE task_lists SET key=?,title=?,description=?,goal=?,status=?,priority=?,scope=?,tags=?,session_id=?,pinned=?,source=?,created_at=?,updated_at=?,completed_at=?,last_read_at=?,read_count=? WHERE id=?`,
-        ).run(
           record.key,
           record.title ?? record.key ?? `Task list ${record.id}`,
           record.description,
@@ -1144,9 +1190,9 @@ export class MemoryStore {
         this.saveTaskItems(db, record.id, record.readItems ?? this.taskItemsFromContent(record.content), record.created_at)
         return
       case "goal":
-        db.prepare(
+        this.execute(
+          db,
           `UPDATE goals SET key=?,title=?,objective=?,status=?,priority=?,scope=?,tags=?,session_id=?,pinned=?,source=?,created_at=?,updated_at=?,completed_at=?,last_read_at=?,read_count=? WHERE id=?`,
-        ).run(
           record.key,
           record.title,
           record.content,
@@ -1169,12 +1215,12 @@ export class MemoryStore {
   }
 
   private saveTaskItems(db: SqliteDatabase, listId: number, items: readonly TaskRowItem[], createdAt: number): void {
-    db.prepare("DELETE FROM task_items WHERE list_id = ?").run(listId)
+    this.execute(db, "DELETE FROM task_items WHERE list_id = ?", listId)
     const now = Date.now()
     items.forEach((item, position) => {
-      db.prepare(
+      this.execute(
+        db,
         "INSERT INTO task_items(list_id, position, title, status, notes, created_at, updated_at, completed_at) VALUES(?,?,?,?,?,?,?,?)",
-      ).run(
         listId,
         position,
         item.title,
@@ -1381,24 +1427,24 @@ export class MemoryStore {
 
   private checkKeyAvailable(db: SqliteDatabase, key: string | null, exceptId?: number): void {
     if (!key) return
-    const clash = db.prepare("SELECT id FROM memory_index WHERE key = ?").get(key)
+    const clash = this.queryGet(db, "SELECT id FROM memory_index WHERE key = ?", key)
     if (clash && Number(clash.id) !== exceptId) throw new Error(`Memory key already exists: ${key}`)
   }
 
   private persistFull(db: SqliteDatabase, record: FullRecord, previousKind?: MemoryKind): void {
     this.checkKeyAvailable(db, record.key, record.id)
     if (previousKind !== undefined && previousKind !== record.kind) {
-      db.prepare(`DELETE FROM ${TABLE_NAME[previousKind]} WHERE id = ?`).run(record.id)
-      db.prepare("UPDATE memory_index SET kind = ?, key = ? WHERE id = ?").run(record.kind, record.key, record.id)
+      this.execute(db, `DELETE FROM ${TABLE_NAME[previousKind]} WHERE id = ?`, record.id)
+      this.execute(db, "UPDATE memory_index SET kind = ?, key = ? WHERE id = ?", record.kind, record.key, record.id)
       this.insertRow(db, record)
       return
     }
     if (previousKind === undefined) {
-      db.prepare("INSERT INTO memory_index(kind, key) VALUES(?, ?)").run(record.kind, record.key)
+      this.execute(db, "INSERT INTO memory_index(kind, key) VALUES(?, ?)", record.kind, record.key)
       this.insertRow(db, { ...record, id: record.id })
       return
     }
-    db.prepare("UPDATE memory_index SET kind = ?, key = ? WHERE id = ?").run(record.kind, record.key, record.id)
+    this.execute(db, "UPDATE memory_index SET kind = ?, key = ? WHERE id = ?", record.kind, record.key, record.id)
     this.updateRow(db, record)
   }
 
@@ -1425,7 +1471,7 @@ export class MemoryStore {
     const kind = kindFromInput ?? "key_memory"
     const draft = this.fullFromDefaults({ ...input, kind }, kind)
     const created = this.transaction(() => {
-      const indexResult = db.prepare("INSERT INTO memory_index(kind, key) VALUES(?, ?)").run(kind, draft.key)
+      const indexResult = this.execute(db, "INSERT INTO memory_index(kind, key) VALUES(?, ?)", kind, draft.key)
       const id = Number(indexResult.lastInsertRowid)
       const withId: FullRecord = { ...draft, id }
       if (kind === "task" && !withId.title) {
@@ -1441,14 +1487,14 @@ export class MemoryStore {
 
   private getIndex(db: SqliteDatabase, id?: number, key?: string): { id: number; kind: MemoryKind } | undefined {
     if (id !== undefined) {
-      const row = db.prepare("SELECT id, kind FROM memory_index WHERE id = ?").get(id)
+      const row = this.queryGet(db, "SELECT id, kind FROM memory_index WHERE id = ?", id)
       if (!row) return undefined
       const kind = normalizeKind(row.kind)
       if (!kind) return undefined
       return { id: Number(row.id), kind }
     }
     if (key !== undefined) {
-      const row = db.prepare("SELECT id, kind FROM memory_index WHERE key = ?").get(key)
+      const row = this.queryGet(db, "SELECT id, kind FROM memory_index WHERE key = ?", key)
       if (!row) return undefined
       const kind = normalizeKind(row.kind)
       if (!kind) return undefined
@@ -1497,7 +1543,9 @@ export class MemoryStore {
       this.persistFull(db, merged, existingFull.kind)
       if (patch.touch) {
         const now = Date.now()
-        db.prepare(`UPDATE ${TABLE_NAME[merged.kind]} SET last_read_at = ?, read_count = read_count + 1 WHERE id = ?`).run(
+        this.execute(
+          db,
+          `UPDATE ${TABLE_NAME[merged.kind]} SET last_read_at = ?, read_count = read_count + 1 WHERE id = ?`,
           now,
           id,
         )
@@ -1512,13 +1560,13 @@ export class MemoryStore {
   delete(id?: number, key?: string): boolean {
     const db = this.connection()
     if (id !== undefined) {
-      const result = db.prepare("DELETE FROM memory_index WHERE id = ?").run(id)
+      const result = this.execute(db, "DELETE FROM memory_index WHERE id = ?", id)
       return Number(result.changes ?? 0) > 0
     }
     if (key !== undefined) {
       const normalized = normalizeKey(key)
       if (!normalized) return false
-      const result = db.prepare("DELETE FROM memory_index WHERE key = ?").run(normalized)
+      const result = this.execute(db, "DELETE FROM memory_index WHERE key = ?", normalized)
       return Number(result.changes ?? 0) > 0
     }
     return false
@@ -1529,14 +1577,20 @@ export class MemoryStore {
     const index = this.getIndex(db, id)
     if (!index) return undefined
     const now = Date.now()
-    db.prepare(`UPDATE ${TABLE_NAME[index.kind]} SET last_read_at = ?, read_count = read_count + 1 WHERE id = ?`).run(
+    this.execute(
+      db,
+      `UPDATE ${TABLE_NAME[index.kind]} SET last_read_at = ?, read_count = read_count + 1 WHERE id = ?`,
       now,
       id,
     )
     if (sessionId) {
-      db.prepare(
+      this.execute(
+        db,
         "INSERT INTO memory_reads(memory_id, session_id, read_at) VALUES(?, ?, ?) ON CONFLICT(memory_id, session_id) DO UPDATE SET read_at = excluded.read_at",
-      ).run(id, sessionId, now)
+        id,
+        sessionId,
+        now,
+      )
     }
     return this.getById(id)
   }
@@ -1632,11 +1686,12 @@ export class MemoryStore {
 
   readSessionMemories(sessionId: string, limit = 20): MemoryRecord[] {
     const db = this.connection()
-    const rows = db
-      .prepare(
-        "SELECT memory_id FROM memory_reads WHERE session_id = ? ORDER BY read_at DESC, memory_id DESC LIMIT ?",
-      )
-      .all(sessionId, limit)
+    const rows = this.queryAll(
+      db,
+      "SELECT memory_id FROM memory_reads WHERE session_id = ? ORDER BY read_at DESC, memory_id DESC LIMIT ?",
+      sessionId,
+      limit,
+    )
     const records: MemoryRecord[] = []
     for (const row of rows) {
       const id = asNumber(row.memory_id)
@@ -1666,40 +1721,46 @@ export class MemoryStore {
     const scopes: Record<string, number> = {}
     for (const kind of MEMORY_KINDS) {
       const table = TABLE_NAME[kind]
-      const countRow = db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()
+      const countRow = this.queryGet(db, `SELECT COUNT(*) AS n FROM ${table}`)
       const count = Number(countRow?.n ?? 0)
       total += count
       kinds[kind] = count
-      const pinRow = db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE pinned = 1`).get()
+      const pinRow = this.queryGet(db, `SELECT COUNT(*) AS n FROM ${table} WHERE pinned = 1`)
       pinned += Number(pinRow?.n ?? 0)
-      for (const row of db.prepare(`SELECT scope, COUNT(*) AS n FROM ${table} GROUP BY scope`).all()) {
+      for (const row of this.queryAll(db, `SELECT scope, COUNT(*) AS n FROM ${table} GROUP BY scope`)) {
         const scope = String(row.scope)
         scopes[scope] = (scopes[scope] ?? 0) + Number(row.n ?? 0)
       }
       if (kind === "task") {
-        const listBytes = db.prepare(
+        const listBytes = this.queryGet(
+          db,
           "SELECT COALESCE(SUM(length(title) + COALESCE(length(description),0) + COALESCE(length(goal),0)),0) AS n FROM task_lists",
-        ).get()
-        const itemBytes = db.prepare(
+        )
+        const itemBytes = this.queryGet(
+          db,
           "SELECT COALESCE(SUM(length(title) + COALESCE(length(notes),0)),0) AS n FROM task_items",
-        ).get()
+        )
         bytes += Number(listBytes?.n ?? 0) + Number(itemBytes?.n ?? 0)
       } else if (kind === "goal") {
-        const row = db.prepare("SELECT COALESCE(SUM(length(objective)+COALESCE(length(title),0)),0) AS n FROM goals").get()
+        const row = this.queryGet(
+          db,
+          "SELECT COALESCE(SUM(length(objective)+COALESCE(length(title),0)),0) AS n FROM goals",
+        )
         bytes += Number(row?.n ?? 0)
       } else if (kind === "skill") {
-        const row = db.prepare(
+        const row = this.queryGet(
+          db,
           "SELECT COALESCE(SUM(length(content)+length(name)+length(description)+COALESCE(length(trigger),0)),0) AS n FROM skills",
-        ).get()
+        )
         bytes += Number(row?.n ?? 0)
       } else if (kind === "preference") {
-        const row = db.prepare("SELECT COALESCE(SUM(length(content)),0) AS n FROM preferences").get()
+        const row = this.queryGet(db, "SELECT COALESCE(SUM(length(content)),0) AS n FROM preferences")
         bytes += Number(row?.n ?? 0)
       } else if (kind === "key_memory") {
-        const row = db.prepare("SELECT COALESCE(SUM(length(content)+COALESCE(length(title),0)),0) AS n FROM key_memories").get()
+        const row = this.queryGet(db, "SELECT COALESCE(SUM(length(content)+COALESCE(length(title),0)),0) AS n FROM key_memories")
         bytes += Number(row?.n ?? 0)
       } else {
-        const row = db.prepare(`SELECT COALESCE(SUM(length(content)+COALESCE(length(title),0)),0) AS n FROM ${table}`).get()
+        const row = this.queryGet(db, `SELECT COALESCE(SUM(length(content)+COALESCE(length(title),0)),0) AS n FROM ${table}`)
         bytes += Number(row?.n ?? 0)
       }
     }
@@ -1708,7 +1769,7 @@ export class MemoryStore {
 
   clear(): number {
     const db = this.connection()
-    const count = Number(db.prepare("SELECT COUNT(*) AS n FROM memory_index").get()?.n ?? 0)
+    const count = Number(this.queryGet(db, "SELECT COUNT(*) AS n FROM memory_index")?.n ?? 0)
     db.exec("DELETE FROM memory_index")
     return count
   }
