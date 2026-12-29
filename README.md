@@ -161,14 +161,19 @@ Statuses: `[ ]`/bullet lines `pending`, `[/]` or `[~]` `in_progress`, `[x]` `com
 | `dbPath` (alias `database`) | `$XDG_DATA_HOME/opencode/stayalive/memory.db` | SQLite file path, or `:memory:` for volatile storage. |
 | `inject` | `true` | Append memories/key guidance to the primary request system prompt (`context` hook). Set `false` to expose tools only. |
 | `skills` | `true` | Register `kind: "skill"` memories as OpenCode skills and reload on changes. |
+| `tasks` | `true` | Enable the task/goal watchdog continuation loop (reminders via synthetic input when the session goes idle with unfinished tasks/goals). Set `false` to disable continuations; audit/curation still follow their own options. |
+| `maxTaskContinuations` | `10` | Maximum watchdog continuation reminders per user-turn cycle (0–100); `0` disables continuations. |
+| `maxTaskStalls` | `3` | Consecutive idle rounds without progress before the watchdog stops reminding (1–20). |
 | `maxInjectChars` | `6000` | Total character budget (500–40000) for the injected block. |
 | `maxInjectPerMemory` | `1200` | Per-memory clipping length in the injected block (100–10000). |
 | `maxInjectRecords` | `30` | Maximum memories in one injected block (1–200). |
 | `autoRelevantLimit` | `8` | Max keyword-relevant memories injected per request (0–50; `0` disables relevance injection and only injects pinned). |
-| `curate` (alias `autoCurate`) | `true` | Run autonomous memory curation via `ctx.session.generate` after user turns when the session goes idle. |
+| `curate` (alias `autoCurate`) | `true` | Run autonomous memory curation via `ctx.session.generate` after user turns when the session goes idle. When both are set, `curate` takes precedence over `autoCurate`. |
 | `audit` | `true` | Use the generated-model API to audit unfinished tasks/goals for evidence before allowing continuation. |
 | `curateTimeoutMs` | `120000` | Timeout in ms for one audit generation call (50–600000); timed-out requests are aborted with AbortSignal. |
 | `maxCuratedUpdates` | `30` | Maximum memory/goal/task updates applied from one audit response (1–100). |
+
+Numeric options are rounded and clamped to their documented range; non-numeric or missing values fall back to the default. `dbPath` values support a leading `~` / `~/` expanded to your home directory (for example `~/.local/share/opencode/stayalive/memory.db`).
 
 Environment variables:
 
@@ -215,7 +220,7 @@ npm run typecheck
 npm test
 ```
 
-`npm test` runs the store/plugin tests with Node's built-in test runner and TypeScript type stripping (`node --experimental-strip-types --test`). Tests use `node:sqlite`, so Node.js >= 22.5 is required.
+`npm test` runs the store/plugin tests with Node's built-in test runner and TypeScript type stripping (`node --experimental-strip-types --test`). Tests use Node's built-in `node:sqlite`, so Node.js >= 22.5 is required.
 
 Source layout:
 
