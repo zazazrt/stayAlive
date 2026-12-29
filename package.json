@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json.schemastore.org/package.json",
+  "name": "stayAlive",
+  "version": "0.1.0",
+  "description": "Long-term SQLite-backed memory for OpenCode agents",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts",
+    "./server": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/*.test.ts"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": "^2.0.0",
+    "effect": "^4.0.0"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@opencode/schema": "^2.7.0",
+    "@tsconfig/bun": "^1.0.12",
+    "@types/bun": "^1.5.0",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.3"
+  }
+}
