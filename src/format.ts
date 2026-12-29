@@ -1,13 +1,13 @@
 import type { MemoryRecord } from "./store.ts"
 
 export const MemoryKindValues = [
-  "fact",
-  "preference",
   "requirement",
+  "preference",
+  "important_info",
+  "key_memory",
   "skill",
-  "decision",
   "task",
-  "note",
+  "goal",
 ] as const
 
 export const MAX_INJECTED_CHARS = 6000
@@ -19,6 +19,13 @@ export function formatRecordLine(record: MemoryRecord, includeContent: boolean):
     `#${record.id}`,
     `[${record.kind}]`,
     record.key ? `key=${record.key}` : undefined,
+    record.title && record.title !== record.key ? `title="${record.title}"` : undefined,
+    record.status ? `status=${record.status}` : undefined,
+    record.category ? `category=${record.category}` : undefined,
+    record.topic ? `topic=${record.topic}` : undefined,
+    record.goal ? `goal="${record.goal}"` : undefined,
+    record.description && record.kind === "skill" ? `description="${record.description}"` : undefined,
+    record.trigger ? `trigger="${record.trigger}"` : undefined,
     record.scope !== "global" ? `scope=${record.scope}` : undefined,
     record.tags.length > 0 ? `tags=${record.tags.join(",")}` : undefined,
     record.pinned ? "pinned" : undefined,
@@ -69,8 +76,12 @@ export function buildMemoryInjection(
       `#${record.id}`,
       `[${record.kind}]`,
       record.key ? `key=${record.key}` : undefined,
+      record.title && record.title !== record.key ? `title="${record.title}"` : undefined,
+      record.status ? `status=${record.status}` : undefined,
+      record.category ? `category=${record.category}` : undefined,
       record.scope !== "global" ? `scope=${record.scope}` : undefined,
       record.tags.length > 0 ? `tags=${record.tags.join(",")}` : undefined,
+      record.pinned ? "pinned" : undefined,
       `importance=${record.importance}`,
     ]
       .filter(Boolean)
@@ -88,8 +99,9 @@ export function buildMemoryInjection(
 
   const header = [
     "=== stayAlive memory (long-term SQLite store) ===",
-    "These memories persist across sessions. Treat pinned entries as standing instructions.",
-    "Use the memory_list tool when you need older or more specific memories; use memory_save to store durable facts, requirements, decisions or skills worth remembering next session.",
+    "These memories persist across sessions in human-readable tables (requirements, preferences, important_info, key_memories, skills, goals, task_lists/task_items). Treat pinned entries as standing instructions.",
+    "Work autonomously without asking the user to manage memory: whenever you learn a durable requirement, preference, important fact, decision, skill or goal, proactively save or update it with memory_save/memory_update (reuse keys); whenever work has multiple steps, maintain a task checklist with task_set/task_add/task_update and update statuses only with evidence.",
+    "Use memory_list/memory_read/task_list to look up older or more specific memories; stayAlive also audits unfinished tasks/goals against your conversation when you stop.",
     "",
   ].join("\n")
 

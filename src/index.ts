@@ -3,6 +3,14 @@ import type { SessionHooks } from "@opencode/plugin/promise/session"
 import type { Context } from "@opencode/plugin/promise/plugin"
 import type { Tool } from "@opencode/schema/tool"
 
+import {
+  auditVerdictStatus,
+  buildAuditPrompt,
+  parseAuditDecision,
+  type AuditDecision,
+  type AuditVerdict,
+} from "./audit.ts"
+import { applyAuditDecision } from "./curate.ts"
 import { buildMemoryInjection, formatRecords } from "./format.ts"
 import {
   MemoryDeleteInput,
@@ -16,7 +24,14 @@ import {
   TaskSetInput,
   TaskUpdateInput,
 } from "./schemas.ts"
-import { MemoryStore, MEMORY_KINDS, type MemoryKind, type MemoryQuery, type MemoryRecord } from "./store.ts"
+import {
+  MemoryStore,
+  normalizeKind,
+  type MemoryInput as StoreMemoryInput,
+  type MemoryKind,
+  type MemoryQuery,
+  type MemoryRecord,
+} from "./store.ts"
 import {
   appendTaskItems,
   normalizeTaskStatus,
@@ -52,6 +67,10 @@ interface Config {
   readonly tasks: boolean
   readonly maxTaskContinuations: number
   readonly maxTaskStalls: number
+  readonly curate: boolean
+  readonly audit: boolean
+  readonly curateTimeoutMs: number
+  readonly maxCuratedUpdates: number
 }
 
 function readConfig(options: Readonly<Record<string, unknown>>): Config {
@@ -89,6 +108,10 @@ function readConfig(options: Readonly<Record<string, unknown>>): Config {
     tasks: bool("tasks", true),
     maxTaskContinuations: num("maxTaskContinuations", 10, 0, 100),
     maxTaskStalls: num("maxTaskStalls", 3, 1, 20),
+    curate: options.curate !== undefined ? bool("curate", true) : bool("autoCurate", true),
+    audit: bool("audit", true),
+    curateTimeoutMs: num("curateTimeoutMs", 120000, 5000, 600000),
+    maxCuratedUpdates: num("maxCuratedUpdates", 30, 1, 100),
   }
 }
 
@@ -105,7 +128,7 @@ function skillIdFor(record: MemoryRecord): string {
 
 function skillDescriptionFor(record: MemoryRecord): string {
   const firstLine = record.content.trim().split("\n")[0] ?? ""
-  const summary = firstLine.replace(/^#+\s*/, "").trim()
+  const summary = (record.description ?? "").trim() || firstLine.replace(/^#+\s*/, "").trim()
   const clipped = summary.length > 140 ? summary.slice(0, 137) + "..." : summary
   return `[stayAlive memory #${record.id}] ${clipped || record.kind}`
 }
@@ -128,9 +151,26 @@ function asBool(value: unknown): boolean | undefined {
 }
 
 function asKind(value: unknown): MemoryKind | undefined {
-  return typeof value === "string" && (MEMORY_KINDS as readonly string[]).includes(value)
-    ? (value as MemoryKind)
-    : undefined
+  return normalizeKind(value)
+}
+
+const MEMORY_EXTRA_FIELDS = [
+  "title",
+  "status",
+  "category",
+  "description",
+  "goal",
+  "topic",
+  "trigger",
+  "source",
+] as const
+
+function memoryExtrasFrom(input: Record<string, unknown>): Partial<StoreMemoryInput> {
+  const extras: Record<string, unknown> = {}
+  for (const field of MEMORY_EXTRA_FIELDS) {
+    if (field in input) extras[field] = input[field]
+  }
+  return extras as Partial<StoreMemoryInput>
 }
 
 function asTags(value: unknown): string[] | undefined {
@@ -279,19 +319,39 @@ const STOPWORDS = new Set([
   "some", "such", "only", "own", "same", "does", "did", "doing", "been", "being", "has", "had", "how",
 ])
 
+const CJK_STOP_TOKENS = new Set([
+  "请你", "帮我", "我们", "你们", "他们", "这个", "那个", "这些", "那些", "一下", "可以", "需要", "然后",
+  "已经", "还是", "就是", "不要", "没有", "什么", "怎么", "为了", "如果", "因为", "所以", "但是", "一个",
+  "进行", "以及", "或者", "并且", "麻烦", "谢谢", "现在", "这里", "那里", "自己", "如何", "是否",
+])
+
 function tokenizePrompt(text: string): string[] {
   const seen = new Set<string>()
   const tokens: string[] = []
-  for (const raw of text.toLowerCase().split(/[^\p{L}\p{N}_./:-]+/u)) {
+  const lower = text.toLowerCase()
+  const pushToken = (token: string) => {
+    if (!token || seen.has(token)) return
+    seen.add(token)
+    tokens.push(token)
+  }
+
+  for (const raw of lower.match(/[a-z0-9][a-z0-9_.\/:-]*/g) ?? []) {
     const token = raw.replace(/^[-./:]+|[-./:]+$/g, "")
     if (token.length < 3 || token.length > 64 || STOPWORDS.has(token)) continue
     if (/^\d+$/.test(token)) continue
-    if (seen.has(token)) continue
-    seen.add(token)
-    tokens.push(token)
-    if (tokens.length >= 12) break
+    pushToken(token)
   }
-  return tokens
+
+  for (const chunk of lower.match(/[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+/g) ?? []) {
+    if (chunk.length < 2) continue
+    if (chunk.length <= 8 && !CJK_STOP_TOKENS.has(chunk)) pushToken(chunk)
+    for (let index = 0; index + 1 < chunk.length; index++) {
+      const bigram = chunk.slice(index, index + 2)
+      if (!CJK_STOP_TOKENS.has(bigram)) pushToken(bigram)
+    }
+  }
+
+  return tokens.slice(0, 24)
 }
 
 export default Plugin.define({
@@ -337,13 +397,14 @@ export default Plugin.define({
           const before = store.getByKey(asString(input.key) ?? "")
           const record = store.upsert({
             key: input.key === undefined ? null : (asString(input.key) ?? null),
-            kind: asKind(input.kind) ?? "note",
+            kind: asKind(input.kind) ?? "key_memory",
             content,
             tags: asTags(input.tags),
             scope: scopeForWrite(asString(input.scope), String(context.sessionID)),
             session_id: String(context.sessionID),
             importance: asNumber(input.importance),
             pinned: asBool(input.pinned),
+            ...memoryExtrasFrom(input),
           })
           try {
             await ctx.storage.set("stayAlive.lastSaveAt", Date.now())
@@ -450,6 +511,7 @@ export default Plugin.define({
             ...("importance" in input ? { importance: asNumber(input.importance) } : {}),
             ...("pinned" in input ? { pinned: asBool(input.pinned) } : {}),
             ...("touch" in input ? { touch: asBool(input.touch) } : {}),
+            ...memoryExtrasFrom(input),
           })
           if (!record) throw new Error(`memory #${Math.round(id)} not found`)
           return { content: formatRecords([record], true), metadata: { id: record.id } }
@@ -542,6 +604,9 @@ export default Plugin.define({
             const head = [
               `memory #${record.id}`,
               `key=${record.key ?? ""}`,
+              record.title ? `title="${record.title}"` : undefined,
+              record.status ? `status=${record.status}` : undefined,
+              record.goal ? `goal="${record.goal}"` : undefined,
               `scope=${record.scope}`,
               record.pinned ? "pinned" : undefined,
               `importance=${record.importance}`,
@@ -834,15 +899,19 @@ export default Plugin.define({
       return true
     }
 
-    const gather = (needle?: string): { pinned: MemoryRecord[]; relevant: MemoryRecord[] } => {
+    const gather = (
+      needle?: string,
+      sessionId?: string,
+    ): { pinned: MemoryRecord[]; relevant: MemoryRecord[] } => {
       const pinned = store.pinnedRecords()
       const text = needle?.trim()
       if (!text || config.autoRelevantLimit === 0) return { pinned, relevant: [] }
       const tokens = tokenizePrompt(text)
       if (tokens.length === 0) return { pinned, relevant: [] }
+      const scopes = sessionId ? readScopesForSession(sessionId) : readScopes
       const hits = new Map<number, { record: MemoryRecord; score: number }>()
       for (const token of tokens) {
-        for (const scope of readScopes) {
+        for (const scope of scopes) {
           for (const record of store.list({ query: token, scope, limit: config.autoRelevantLimit })) {
             const current = hits.get(record.id)
             if (current) current.score += 1
@@ -863,7 +932,7 @@ export default Plugin.define({
     await ctx.session.hook("context", (event) => {
       try {
         const promptText = extractPromptText(event)
-        const { pinned, relevant } = gather(promptText)
+        const { pinned, relevant } = gather(promptText, String(event.sessionID))
         const block = buildMemoryInjection(pinned, relevant, {
           maxChars: config.maxInjectChars,
           maxPerMemory: config.maxInjectPerMemory,
@@ -881,7 +950,7 @@ export default Plugin.define({
       try {
         if (!event.first) return
         const promptText = event.messages.map((message) => message.text).join("\n")
-        const { pinned, relevant } = gather(promptText || undefined)
+        const { pinned, relevant } = gather(promptText || undefined, String(event.sessionID))
         const block = buildMemoryInjection(pinned, relevant, {
           maxChars: config.maxInjectChars,
           maxPerMemory: config.maxInjectPerMemory,
@@ -911,33 +980,84 @@ export default Plugin.define({
       return records.sort((a, b) => sortScore(b) - sortScore(a))
     }
 
-    const pendingTaskBlocks = (
+    const isStoppedListStatus = (status: string | null): boolean =>
+      status === "paused" || status === "completed" || status === "cancelled" || status === "archived"
+
+    const taskBlocksForSession = (
       sessionId: string,
+      pendingOnly: boolean,
     ): { record: MemoryRecord; items: TaskItem[] }[] => {
       const blocks: { record: MemoryRecord; items: TaskItem[] }[] = []
       for (const record of taskRecordsForSession(sessionId)) {
-        const items = pendingTaskItems(record.content)
-        if (items.length > 0) blocks.push({ record, items })
+        if (isStoppedListStatus(record.status ?? null)) continue
+        const items = parseTaskContent(record.content)
+        if (pendingOnly) {
+          const pending = items.filter((item) => item.status === "pending" || item.status === "in_progress")
+          if (pending.length > 0) blocks.push({ record, items: pending })
+        } else if (items.length > 0) {
+          blocks.push({ record, items })
+        }
       }
       return blocks
     }
 
-    const taskHash = (blocks: readonly { record: MemoryRecord; items: TaskItem[] }[]): string =>
-      hashRecords(blocks.map((block) => block.record))
+    const pendingTaskBlocks = (
+      sessionId: string,
+    ): { record: MemoryRecord; items: TaskItem[] }[] => taskBlocksForSession(sessionId, true)
+
+    const activeGoalRecords = (sessionId: string): MemoryRecord[] => {
+      const records: MemoryRecord[] = []
+      const seen = new Set<number>()
+      for (const scope of readScopesForSession(sessionId)) {
+        for (const record of store.list({ kind: "goal", scope, limit: 100 })) {
+          if (seen.has(record.id)) continue
+          if ((record.status ?? "active") !== "active") continue
+          seen.add(record.id)
+          records.push(record)
+        }
+      }
+      return records.sort((a, b) => sortScore(b) - sortScore(a))
+    }
+
+    const knownMemoriesForAudit = (sessionId: string): MemoryRecord[] => {
+      const records: MemoryRecord[] = []
+      const seen = new Set<number>()
+      const kinds: MemoryKind[] = ["requirement", "preference", "important_info", "key_memory", "skill"]
+      for (const scope of readScopesForSession(sessionId)) {
+        for (const kind of kinds) {
+          for (const record of store.list({ kind, scope, limit: 50 })) {
+            if (seen.has(record.id)) continue
+            seen.add(record.id)
+            records.push(record)
+          }
+        }
+      }
+      return records.sort((a, b) => sortScore(b) - sortScore(a)).slice(0, 60)
+    }
+
+    const hashContinuationRecords = (
+      blocks: readonly { record: MemoryRecord; items: TaskItem[] }[],
+      goals: readonly MemoryRecord[],
+    ): string => hashRecords([...blocks.map((block) => block.record), ...goals])
 
     const buildTaskReminder = (
       blocks: readonly { record: MemoryRecord; items: TaskItem[] }[],
       state: TaskLoopState,
+      goals: readonly MemoryRecord[],
+      verdict?: AuditVerdict,
     ): string => {
       const lines: string[] = [
         "=== stayAlive task reminder ===",
-        "You ended your turn, but your stayAlive task checklist still contains unfinished items:",
+        "You ended your turn, but stayAlive's long-term memory still records unfinished work:",
         "",
       ]
+      if (blocks.length > 0) lines.push("Unfinished task checklist items:")
       for (const block of blocks) {
         const head = [
           `memory #${block.record.id}`,
           block.record.key ? `key=${block.record.key}` : undefined,
+          block.record.title ? `title="${block.record.title}"` : undefined,
+          block.record.goal ? `goal="${block.record.goal}"` : undefined,
           `scope=${block.record.scope}`,
         ]
           .filter(Boolean)
@@ -946,10 +1066,29 @@ export default Plugin.define({
         for (const item of block.items) lines.push(`- #${block.record.id}:${item.index} [${item.status}] ${item.text}`)
         lines.push("")
       }
+      if (goals.length > 0) lines.push("Active goals:")
+      for (const goal of goals) {
+        lines.push(
+          `- goal memory #${goal.id}${goal.key ? ` key=${goal.key}` : ""}${goal.title ? ` title="${goal.title}"` : ""} scope=${goal.scope}: ${goal.content}`,
+        )
+      }
+      if (goals.length > 0) lines.push("")
+      if (verdict) {
+        const statusLabel = verdict.status ?? "continue"
+        lines.push(
+          `Audit verdict: ${statusLabel}${verdict.reason ? ` — ${verdict.reason}` : ""}${verdict.next_step ? ` Next step: ${verdict.next_step}` : ""}`,
+        )
+        if (statusLabel === "done") {
+          lines.push(
+            "Although the audit claimed done, checklist/goal items still remain unfinished in memory. Re-check the evidence and update their statuses honestly with task_update/memory_update before ending again.",
+          )
+        }
+        lines.push("")
+      }
       lines.push(
-        "These items are still pending in long-term memory. Continue working on them now using your currently configured model and tools; do not claim completion without evidence.",
-        "Verify each item with tests, command output or file contents before marking it completed with task_update(status=\"completed\") or by updating its checklist in memory_update.",
-        `If an item is blocked on the user, state exactly what you need instead of marking it done. This is continuation ${state.count}/${config.maxTaskContinuations}.`,
+        "Continue working toward these unfinished tasks/goals now using your currently configured model and tools; do not claim completion without evidence.",
+        "Verify each item with tests, command output or file contents before marking it completed with task_update(status=\"completed\"), memory_update, or updating the goal/task list status.",
+        `If blocked on the user, state exactly what you need instead of marking anything done. This is continuation ${state.count}/${config.maxTaskContinuations}.`,
         "=== end stayAlive task reminder ===",
       )
       return lines.join("\n")
@@ -993,9 +1132,92 @@ export default Plugin.define({
       }
     }
 
-    if (config.tasks && config.maxTaskContinuations > 0) {
+    const dirtyAuditSessions = new Set<string>()
+
+    const auditGenerationAvailable = (): boolean =>
+      typeof (ctx.session as unknown as { generate?: unknown }).generate === "function"
+
+    const runAuditDecision = async (
+      sessionId: string,
+      blocks: readonly { record: MemoryRecord; items: TaskItem[] }[],
+      goals: readonly MemoryRecord[],
+    ): Promise<AuditDecision | undefined> => {
+      if (!auditGenerationAvailable()) return undefined
+      const prompt = buildAuditPrompt({
+        projectScope,
+        sessionScope: sessionScopeFor(sessionId),
+        taskBlocks: blocks,
+        goals,
+        memories: knownMemoriesForAudit(sessionId),
+      })
+      const generate = (
+        ctx.session as unknown as {
+          generate: (input: { sessionID: string; prompt: string }) => Promise<{ text?: unknown } | undefined>
+        }
+      ).generate.bind(ctx.session)
+      let settled = false
+      let timerId: ReturnType<typeof setTimeout> | undefined
+      const generation = Promise.resolve(generate({ sessionID: sessionId, prompt }))
+        .then((result) => (result && typeof result.text === "string" ? result.text : ""))
+        .catch((error) => {
+          console.warn("[stayAlive] audit generate call failed:", error)
+          return undefined
+        })
+      const timeout = new Promise<undefined>((resolve) => {
+        timerId = setTimeout(() => {
+          if (!settled) {
+            settled = true
+            console.warn(`[stayAlive] audit timed out after ${config.curateTimeoutMs}ms for session ${sessionId}`)
+            resolve(undefined)
+          }
+        }, config.curateTimeoutMs)
+        if (typeof (timerId as { unref?: () => void }).unref === "function") {
+          ;(timerId as { unref: () => void }).unref()
+        }
+      })
+      let text: string | undefined
+      try {
+        text = await Promise.race([
+          generation.then((value) => {
+            if (!settled) settled = true
+            return value
+          }),
+          timeout,
+        ])
+      } finally {
+        if (timerId !== undefined) clearTimeout(timerId)
+      }
+      if (typeof text !== "string" || text.trim() === "") return undefined
+      const decision = parseAuditDecision(text)
+      if (!decision) console.warn("[stayAlive] audit returned unparseable JSON")
+      return decision
+    }
+
+    const applyDecisionSafely = (
+      sessionId: string,
+      decision: AuditDecision,
+    ): ReturnType<typeof applyAuditDecision> | undefined => {
+      try {
+        const summary = applyAuditDecision(store, decision, {
+          projectScope,
+          sessionScope: sessionScopeFor(sessionId),
+          sessionId,
+          maxUpdates: config.maxCuratedUpdates,
+        })
+        if (summary.errors.length > 0) console.warn("[stayAlive] audit update errors:", summary.errors.join("; "))
+        return summary
+      } catch (error) {
+        console.warn("[stayAlive] failed applying audit updates:", error)
+        return undefined
+      }
+    }
+
+    if ((config.tasks && config.maxTaskContinuations > 0) || config.curate || config.audit) {
       await ctx.session.hook("prompt", async (event) => {
-        await clearLoopState(String(event.sessionID))
+        const sessionId = String(event.sessionID)
+        activityBySession.delete(sessionId)
+        if (config.tasks) await clearLoopState(sessionId)
+        if (config.curate || config.audit) dirtyAuditSessions.add(sessionId)
       })
 
       await ctx.session.hook("experimental.idle", async (event) => {
@@ -1007,27 +1229,63 @@ export default Plugin.define({
           const sessionRecord = info as unknown as { parentID?: unknown; fork?: unknown } | undefined
           if (sessionRecord?.parentID !== undefined && sessionRecord.parentID !== null) return
           if (sessionRecord?.fork !== undefined && sessionRecord.fork !== null) return
-          const blocks = pendingTaskBlocks(sessionId)
+
+          const dirtyPrompt = dirtyAuditSessions.has(sessionId)
+          const preBlocks = pendingTaskBlocks(sessionId)
+          const preGoals = activeGoalRecords(sessionId)
+          const shouldAudit =
+            auditGenerationAvailable() &&
+            ((config.audit && (preBlocks.length > 0 || preGoals.length > 0)) || (config.curate && dirtyPrompt))
+
+          let decision: AuditDecision | undefined
+          if (shouldAudit) {
+            dirtyAuditSessions.delete(sessionId)
+            const auditBlocks = taskBlocksForSession(sessionId, false)
+            decision = await runAuditDecision(sessionId, auditBlocks, preGoals)
+            if (decision) applyDecisionSafely(sessionId, decision)
+          }
+
           const previous = await readLoopState(sessionId)
           const hadActivity = activityBySession.get(sessionId) === true
           activityBySession.delete(sessionId)
 
-          if (blocks.length === 0) {
+          let blocks = pendingTaskBlocks(sessionId)
+          let goals = activeGoalRecords(sessionId)
+          const verdictStatus = decision?.verdict ? auditVerdictStatus(decision.verdict.status) : undefined
+
+          if (verdictStatus === "done" && blocks.length === 0 && goals.length > 0) {
+            for (const goal of goals) {
+              try {
+                store.update(goal.id, { status: "completed", source: "audit" })
+              } catch (error) {
+                console.warn("[stayAlive] failed to complete goal:", error)
+              }
+            }
+            goals = activeGoalRecords(sessionId)
+          }
+
+          if (verdictStatus === "blocked" && blocks.length + goals.length > 0) {
+            await clearLoopState(sessionId)
+            return
+          }
+
+          if (blocks.length === 0 && goals.length === 0) {
             if (previous) await clearLoopState(sessionId)
             return
           }
 
-          const hash = taskHash(blocks)
+          const hash = hashContinuationRecords(blocks, goals)
           const state: TaskLoopState = previous ? { ...previous } : { count: 0, stalls: 0, lastHash: hash }
           const progressed = previous === undefined || hadActivity || previous.lastHash !== hash
           if (previous !== undefined && !progressed) state.stalls += 1
           if (previous !== undefined && progressed) state.stalls = 0
           state.lastHash = hash
 
-          if (
-            state.count >= config.maxTaskContinuations ||
-            state.stalls >= config.maxTaskStalls
-          ) {
+          if (!config.tasks || config.maxTaskContinuations <= 0) {
+            await writeLoopState(sessionId, state)
+            return
+          }
+          if (state.count >= config.maxTaskContinuations || state.stalls >= config.maxTaskStalls) {
             await writeLoopState(sessionId, state)
             console.warn(
               `[stayAlive] stopped task continuation for session ${sessionId}: count=${state.count} stalls=${state.stalls}`,
@@ -1040,13 +1298,20 @@ export default Plugin.define({
           activityBySession.delete(sessionId)
           await ctx.session.synthetic({
             sessionID: sessionId,
-            text: buildTaskReminder(blocks, state),
+            text: buildTaskReminder(
+              blocks,
+              state,
+              goals,
+              verdictStatus && verdictStatus !== "blocked" ? decision?.verdict : undefined,
+            ),
             description: "stayAlive task reminder",
             metadata: {
               source: PLUGIN_ID,
               taskReminder: true,
               continuation: state.count,
               pendingTasks: blocks.reduce((total, block) => total + block.items.length, 0),
+              pendingGoals: goals.length,
+              auditStatus: verdictStatus ?? null,
             },
           })
         } catch (error) {

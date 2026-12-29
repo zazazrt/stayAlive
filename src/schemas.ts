@@ -1,13 +1,36 @@
-import { MemoryKindValues } from "./format.ts"
-
 export type JsonSchema = Record<string, unknown>
 
 const kindSchema: JsonSchema = {
   type: "string",
-  enum: [...MemoryKindValues],
+  enum: [
+    "requirement",
+    "preference",
+    "important_info",
+    "key_memory",
+    "skill",
+    "task",
+    "goal",
+    "fact",
+    "decision",
+    "note",
+  ],
   description:
-    "Category of the memory: fact (durable knowledge), preference (user/team style), requirement (rules and constraints), skill (how-to/sop), decision (chosen approach), task (a checklist of work items), note (anything else).",
+    "Category stored in its own human-readable SQLite table: requirement (standing rules and constraints, requirements table), preference (user/team style, preferences table), important_info (durable facts, important_info table), key_memory (decisions and key memories, key_memories table), skill (how-to/SOP, skills table), task (checklist work items, task_lists/task_items tables), goal (objective to achieve, goals table). Legacy aliases fact→important_info, decision/note→key_memory.",
 }
+
+const extraFields = (): Record<string, JsonSchema> => ({
+  title: { anyOf: [{ type: "string" }, { type: "null" }], description: "Optional short human title (used by requirements, skills, goals, task lists)." },
+  status: {
+    anyOf: [{ type: "string" }, { type: "null" }],
+    description:
+      "Kind-specific status: requirement active|in_progress|fulfilled|superseded|cancelled; task list active|paused|completed|archived|cancelled; goal active|paused|completed|cancelled.",
+  },
+  category: { anyOf: [{ type: "string" }, { type: "null" }], description: "Optional category label for preferences/key memories." },
+  description: { anyOf: [{ type: "string" }, { type: "null" }], description: "Optional longer description; required-ish for skills." },
+  goal: { anyOf: [{ type: "string" }, { type: "null" }], description: "Task list goal/objective." },
+  topic: { anyOf: [{ type: "string" }, { type: "null" }], description: "Optional topic label for important_info." },
+  trigger: { anyOf: [{ type: "string" }, { type: "null" }], description: "When a skill should be invoked." },
+})
 
 export const MemorySaveInput: JsonSchema = {
   type: "object",
@@ -46,6 +69,7 @@ export const MemorySaveInput: JsonSchema = {
       type: "boolean",
       description: "Pinned memories are always injected into session context. Use sparingly for standing rules.",
     },
+    ...extraFields(),
   },
 }
 
@@ -92,6 +116,7 @@ export const MemoryUpdateInput: JsonSchema = {
     importance: { type: "integer", minimum: 1, maximum: 5 },
     pinned: { type: "boolean" },
     touch: { type: "boolean", description: "Also mark the memory as read when updating." },
+    ...extraFields(),
   },
 }
 

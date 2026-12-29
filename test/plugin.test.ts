@@ -18,6 +18,9 @@ function harness(options: Record<string, unknown> = {}) {
   const commands: { name: string; execute: (input: { sessionID: string }) => Promise<void> }[] = []
   const prompts: unknown[] = []
   const synthetics: any[] = []
+  const generateInputs: any[] = []
+  const generateQueue: Array<{ text?: unknown } | ((input: any) => Promise<{ text?: unknown }> | { text?: unknown }) | undefined> =
+    []
   const storageMap = new Map<string, unknown>()
   const skills = new Map<string, unknown>()
   const ctx: any = {
@@ -69,12 +72,32 @@ function harness(options: Record<string, unknown> = {}) {
       get: async ({ sessionID }: { sessionID: string }) => ({ id: sessionID }),
     },
   }
+  if (options.__installGenerate === true) {
+    ctx.session.generate = async (input: any) => {
+      generateInputs.push(input)
+      const next = generateQueue.shift()
+      if (typeof next === "function") return await next(input)
+      return next ?? { text: "{}" }
+    }
+  }
   const tool = (name: string): FakeTool => {
     const found = tools.find((item) => item.name === name)
     assert.ok(found, `missing tool ${name}`)
     return found!
   }
-  return { ctx, tools, hooks, commands, prompts, synthetics, storageMap, skills, tool }
+  return {
+    ctx,
+    tools,
+    hooks,
+    commands,
+    prompts,
+    synthetics,
+    generateInputs,
+    generateQueue,
+    storageMap,
+    skills,
+    tool,
+  }
 }
 
 test("plugin registers tools, command and injects memories into context", async () => {
@@ -388,5 +411,342 @@ test("idle hook ignores subagent child sessions and sessions with background wor
     background: [{ kind: "subagent", sessionID: "ses_parent", childSessionID: "ses_child", agent: "x", description: "y" }],
   })
   assert.equal(h.synthetics.length, 0)
+  await cleanup?.()
+})
+
+test("idle audit autonomously extracts human-table memories, maintains tasks/goals and continues with current session model", async () => {
+  assert.equal(plugin.id, "stayAlive")
+  const h = harness({ __installGenerate: true })
+  const cleanup = await plugin.setup(h.ctx)
+  h.generateQueue.push({
+    text: JSON.stringify({
+      verdict: { status: "continue", reason: "Run tests before release", next_step: "Run npm test and fix failures" },
+      memories: [
+        {
+          table: "requirement",
+          action: "upsert",
+          key: "requirement/no-breaking-api",
+          title: "No breaking API",
+          content: "Do not break the existing public API when shipping releases.",
+          status: "active",
+          scope: "global",
+          importance: 5,
+          pinned: true,
+          tags: ["api", "release"],
+        },
+        {
+          table: "preference",
+          action: "upsert",
+          key: "user/language-preference",
+          content: "User prefers concise replies in Chinese.",
+          category: "communication",
+          scope: "global",
+          importance: 4,
+        },
+        {
+          table: "important_info",
+          action: "upsert",
+          key: "info/release-channel",
+          title: "Release channel",
+          topic: "release",
+          content: "Release artifacts are uploaded through npm publish in CI.",
+          scope: "project:/apps/stayAlive",
+        },
+        {
+          table: "key_memory",
+          action: "upsert",
+          key: "decision/stay-sqlite",
+          content: "Decision: stayAlive persists memory in SQLite with human-readable tables.",
+          category: "architecture",
+          scope: "project:/apps/stayAlive",
+        },
+        {
+          table: "skill",
+          action: "upsert",
+          key: "skill/release",
+          content: "# Release process\nRun npm test then npm publish",
+          description: "How to release stayAlive",
+          trigger: "When user asks to release",
+          scope: "project:/apps/stayAlive",
+        },
+      ],
+      goals: [
+        {
+          action: "upsert",
+          key: "goal/release-v2",
+          title: "Release v2",
+          objective: "Ship stayAlive v2 without breaking public API",
+          status: "active",
+          scope: "project:/apps/stayAlive",
+        },
+      ],
+      task_lists: [
+        {
+          action: "upsert",
+          key: "task/release-v2",
+          title: "Release v2 checklist",
+          goal: "Ship stayAlive v2",
+          items: [
+            { text: "Run tests", status: "pending" },
+            { text: "Write release notes", status: "completed" },
+          ],
+          scope: "project:/apps/stayAlive",
+        },
+      ],
+      task_updates: [{ list_key: "task/release-v2", index: 0, status: "in_progress" }],
+    }),
+  })
+
+  await h.hooks["session:prompt"]?.({ sessionID: "ses_a", prompt: { prompt: { text: "Release v2 please." } } })
+  await h.hooks["session:experimental.idle"]({ sessionID: "ses_a", background: [] })
+
+  assert.equal(h.generateInputs.length, 1)
+  assert.deepEqual(Object.keys(h.generateInputs[0]).sort(), ["prompt", "sessionID"])
+  assert.equal(h.generateInputs[0].sessionID, "ses_a")
+  assert.match(String(h.generateInputs[0].prompt), /autonomous memory curator and task auditor/)
+  assert.match(String(h.generateInputs[0].prompt), /project:\/apps\/stayAlive/)
+  assert.match(String(h.generateInputs[0].prompt), /session:ses_a/)
+
+  const reqList = await h.tool("memory_list").execute({ kind: "requirement", query: "public API" }, { sessionID: "ses_a" })
+  assert.match(String(reqList.content), /\[requirement\]/)
+  assert.match(String(reqList.content), /key=requirement\/no-breaking-api/)
+  assert.match(String(reqList.content), /title="No breaking API"/)
+  assert.match(String(reqList.content), /status=active/)
+  assert.match(String(reqList.content), /pinned/)
+
+  const prefList = await h.tool("memory_list").execute({ kind: "preference", query: "Chinese" }, { sessionID: "ses_a" })
+  assert.match(String(prefList.content), /category=communication/)
+  assert.match(String(prefList.content), /User prefers concise replies/)
+
+  const infoList = await h.tool("memory_list").execute({ kind: "important_info", query: "npm publish" }, { sessionID: "ses_a" })
+  assert.match(String(infoList.content), /topic=release/)
+  assert.match(String(infoList.content), /Release artifacts/)
+
+  const keyList = await h.tool("memory_list").execute({ kind: "key_memory", query: "SQLite" }, { sessionID: "ses_a" })
+  assert.match(String(keyList.content), /category=architecture/)
+  assert.match(String(keyList.content), /human-readable tables/)
+
+  const skillList = await h.tool("memory_list").execute({ kind: "skill", query: "Release process" }, { sessionID: "ses_a" })
+  assert.match(String(skillList.content), /key=skill\/release/)
+  assert.match(String(skillList.content), /How to release stayAlive/)
+  assert.match(String(skillList.content), /When user asks to release/)
+
+  const goals = await h.tool("memory_list").execute({ kind: "goal", scope: "project:/apps/stayAlive" }, { sessionID: "ses_a" })
+  assert.match(String(goals.content), /\[goal\]/)
+  assert.match(String(goals.content), /key=goal\/release-v2/)
+  assert.match(String(goals.content), /status=active/)
+  assert.match(String(goals.content), /Ship stayAlive v2 without breaking public API/)
+
+  const tasks = await h.tool("task_list").execute({}, { sessionID: "ses_a" })
+  assert.match(String(tasks.content), /key=task\/release-v2/)
+  assert.match(String(tasks.content), /title="Release v2 checklist"/)
+  assert.match(String(tasks.content), /goal="Ship stayAlive v2"/)
+  assert.match(String(tasks.content), /\d+:0 \[in_progress\] Run tests/)
+  assert.match(String(tasks.content), /\d+:1 \[completed\] Write release notes/)
+
+  const stats = await h.tool("memory_stats").execute({}, { sessionID: "ses_a" })
+  const kindsMatch = /kinds: (\{.*\})/.exec(String(stats.content))
+  assert.ok(kindsMatch)
+  const kinds = JSON.parse(kindsMatch![1])
+  assert.equal(kinds.requirement, 1)
+  assert.equal(kinds.preference, 1)
+  assert.equal(kinds.important_info, 1)
+  assert.equal(kinds.key_memory, 1)
+  assert.equal(kinds.skill, 1)
+  assert.equal(kinds.goal, 1)
+  assert.equal(kinds.task, 1)
+
+  assert.equal(h.synthetics.length, 1)
+  const reminder = String(h.synthetics[0].text)
+  assert.match(reminder, /Run tests/)
+  assert.doesNotMatch(reminder, /Write release notes/)
+  assert.match(reminder, /Active goals:/)
+  assert.match(reminder, /Ship stayAlive v2 without breaking public API/)
+  assert.match(reminder, /Audit verdict: continue/)
+  assert.match(reminder, /Run npm test and fix failures/)
+  assert.match(reminder, /currently configured model/)
+  assert.equal(h.synthetics[0].metadata.auditStatus, "continue")
+  assert.equal(h.synthetics[0].metadata.pendingGoals, 1)
+
+  // The next idle sends conversation state (existing keys/tasks/goals) back to the auditor using the same session API.
+  await h.hooks["tool:execute.after"]?.({ tool: "bash", status: "completed", sessionID: "ses_a" })
+  h.generateQueue.push({
+    text: JSON.stringify({
+      verdict: { status: "done", reason: "Tests passed and release scope satisfied", next_step: null },
+      memories: [
+        {
+          table: "requirement",
+          action: "upsert",
+          key: "requirement/no-breaking-api",
+          status: "fulfilled",
+        },
+      ],
+      goals: [
+        {
+          action: "upsert",
+          key: "goal/release-v2",
+          objective: "Ship stayAlive v2 without breaking public API",
+          status: "completed",
+          scope: "project:/apps/stayAlive",
+        },
+      ],
+      task_updates: [{ list_key: "task/release-v2", index: 0, status: "completed" }],
+    }),
+  })
+  await h.hooks["session:experimental.idle"]({ sessionID: "ses_a", background: [] })
+
+  assert.equal(h.generateInputs.length, 2)
+  const secondPrompt = String(h.generateInputs[1].prompt)
+  assert.match(secondPrompt, /requirement\/no-breaking-api/)
+  assert.match(secondPrompt, /key=task\/release-v2/)
+  assert.match(secondPrompt, /goal\/release-v2/)
+  assert.equal(h.synthetics.length, 1, "no continuation when audit completes tasks/goals")
+
+  const reqAfter = await h.tool("memory_list").execute({ kind: "requirement", query: "public API" }, { sessionID: "ses_a" })
+  assert.match(String(reqAfter.content), /status=fulfilled/)
+  const goalAfter = await h.tool("memory_list").execute({ kind: "goal", scope: "project:/apps/stayAlive" }, { sessionID: "ses_a" })
+  assert.match(String(goalAfter.content), /status=completed/)
+  const taskAfter = await h.tool("task_list").execute({}, { sessionID: "ses_a" })
+  assert.match(String(taskAfter.content), /\d+:0 \[completed\] Run tests/)
+
+  await cleanup?.()
+})
+
+test("idle audit extracts memories without creating tasks and stays silent", async () => {
+  assert.equal(plugin.id, "stayAlive")
+  const h = harness({ __installGenerate: true })
+  const cleanup = await plugin.setup(h.ctx)
+  h.generateQueue.push({
+    text:
+      "```json\n" +
+      JSON.stringify({
+        verdict: { status: "done", reason: "Question answered; preference stored" },
+        memories: [
+          {
+            table: "preference",
+            action: "upsert",
+            key: "user/timezone",
+            content: "User works in UTC+8.",
+            category: "workflow",
+            scope: "global",
+          },
+        ],
+      }) +
+      "\n```",
+  })
+  await h.hooks["session:prompt"]?.({ sessionID: "ses_b", prompt: { prompt: { text: "Remember I am in UTC+8." } } })
+  await h.hooks["session:experimental.idle"]({ sessionID: "ses_b", background: [] })
+  assert.equal(h.generateInputs.length, 1)
+  assert.equal(h.synthetics.length, 0)
+  const prefs = await h.tool("memory_list").execute({ kind: "preference", query: "UTC+8" }, { sessionID: "ses_b" })
+  assert.match(String(prefs.content), /User works in UTC\+8/)
+  await cleanup?.()
+})
+
+test("idle audit respects blocked verdicts and inconsistent done claims", async () => {
+  assert.equal(plugin.id, "stayAlive")
+  const blockedHarness = harness({ __installGenerate: true })
+  const cleanupBlocked = await plugin.setup(blockedHarness.ctx)
+  await blockedHarness.tool("task_set").execute(
+    { items: [{ text: "Deploy to production", status: "pending" }], key: "task/deploy" },
+    { sessionID: "ses_block" },
+  )
+  blockedHarness.generateQueue.push({
+    text: JSON.stringify({
+      verdict: { status: "blocked", reason: "Needs production deploy credentials from user", next_step: null },
+    }),
+  })
+  await blockedHarness.hooks["session:experimental.idle"]({ sessionID: "ses_block", background: [] })
+  assert.equal(blockedHarness.generateInputs.length, 1)
+  assert.equal(blockedHarness.synthetics.length, 0)
+  assert.equal(blockedHarness.storageMap.has("stayAlive.taskLoop:ses_block"), false)
+  await cleanupBlocked?.()
+
+  const doneHarness = harness({ __installGenerate: true })
+  const cleanupDone = await plugin.setup(doneHarness.ctx)
+  const saved = await doneHarness.tool("task_set").execute(
+    { items: [{ text: "Run tests", status: "pending" }], key: "task/verify" },
+    { sessionID: "ses_done" },
+  )
+  doneHarness.generateQueue.push({
+    text: JSON.stringify({
+      verdict: { status: "done", reason: "Assistant said tests pass", next_step: null },
+    }),
+  })
+  await doneHarness.hooks["session:experimental.idle"]({ sessionID: "ses_done", background: [] })
+  assert.equal(doneHarness.generateInputs.length, 1)
+  assert.equal(doneHarness.synthetics.length, 1, "audit done without updating pending checklist still reminds")
+  const reminder = String(doneHarness.synthetics[0].text)
+  assert.match(reminder, /Audit verdict: done/)
+  assert.match(reminder, /still remain unfinished/)
+  assert.match(reminder, /Run tests/)
+  void saved
+  await cleanupDone?.()
+})
+
+test("idle audit marks active goals completed when API verdict is done with no unfinished tasks", async () => {
+  assert.equal(plugin.id, "stayAlive")
+  const h = harness({ __installGenerate: true })
+  const cleanup = await plugin.setup(h.ctx)
+  await h.tool("memory_save").execute(
+    {
+      kind: "goal",
+      key: "goal/docs",
+      title: "Write docs",
+      content: "Document the human-readable SQLite tables.",
+      scope: "project:/apps/stayAlive",
+    },
+    { sessionID: "ses_g" },
+  )
+  h.generateQueue.push({
+    text: JSON.stringify({
+      verdict: { status: "done", reason: "README now documents every table with evidence" },
+    }),
+  })
+  await h.hooks["session:experimental.idle"]({ sessionID: "ses_g", background: [] })
+  assert.equal(h.generateInputs.length, 1)
+  assert.match(String(h.generateInputs[0].prompt), /key=goal\/docs/)
+  assert.equal(h.synthetics.length, 0)
+  const goals = await h.tool("memory_list").execute({ kind: "goal", scope: "project:/apps/stayAlive" }, { sessionID: "ses_g" })
+  assert.match(String(goals.content), /status=completed/)
+  await cleanup?.()
+})
+
+test("context injection automatically retrieves Chinese memories by bigram keywords without spaces", async () => {
+  const h = harness()
+  const cleanup = await plugin.setup(h.ctx)
+  await h.tool("memory_save").execute(
+    {
+      content: "用户偏好简洁中文回复，不要冗长解释。",
+      kind: "preference",
+      key: "user/chinese-style",
+      scope: "global",
+      pinned: false,
+      tags: ["style"],
+    },
+    { sessionID: "ses_cn" },
+  )
+  await h.tool("memory_save").execute(
+    {
+      content: "部署流程需要先运行全部测试再发布。",
+      kind: "requirement",
+      key: "requirement/deploy-tests",
+      scope: "global",
+      tags: ["deploy"],
+    },
+    { sessionID: "ses_cn" },
+  )
+  const event: any = {
+    sessionID: "ses_cn",
+    prompt: { prompt: { text: "请帮我发布版本前确认测试" } },
+    system: [{ text: "BASE" }],
+    messages: [],
+    tools: {},
+  }
+  await h.hooks["session:context"](event)
+  const injected = String(event.system[0].text)
+  assert.match(injected, /=== stayAlive memory/)
+  assert.match(injected, /部署流程需要先运行全部测试再发布/)
+  assert.doesNotMatch(injected, /用户偏好简洁中文回复/)
   await cleanup?.()
 })

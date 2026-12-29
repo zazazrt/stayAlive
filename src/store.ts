@@ -2,31 +2,76 @@ import { mkdirSync } from "node:fs"
 import { createRequire } from "node:module"
 import os from "node:os"
 import path from "node:path"
+import { parseTaskContent, renderTaskContent, type TaskStatus } from "./tasks.ts"
 
 export type MemoryKind =
-  | "fact"
-  | "preference"
   | "requirement"
+  | "preference"
+  | "important_info"
+  | "key_memory"
   | "skill"
-  | "decision"
   | "task"
-  | "note"
+  | "goal"
 
 export const MEMORY_KINDS: readonly MemoryKind[] = [
-  "fact",
-  "preference",
   "requirement",
+  "preference",
+  "important_info",
+  "key_memory",
   "skill",
-  "decision",
   "task",
-  "note",
+  "goal",
 ]
+
+const KIND_ALIASES: Readonly<Record<string, MemoryKind>> = {
+  requirement: "requirement",
+  requirements: "requirement",
+  preference: "preference",
+  preferences: "preference",
+  fact: "important_info",
+  facts: "important_info",
+  important_info: "important_info",
+  important_information: "important_info",
+  important: "important_info",
+  info: "important_info",
+  decision: "key_memory",
+  decisions: "key_memory",
+  note: "key_memory",
+  notes: "key_memory",
+  key_memory: "key_memory",
+  key_memories: "key_memory",
+  memory: "key_memory",
+  skill: "skill",
+  skills: "skill",
+  task: "task",
+  tasks: "task",
+  task_list: "task",
+  task_lists: "task",
+  checklist: "task",
+  goal: "goal",
+  goals: "goal",
+  objective: "goal",
+}
+
+export function normalizeKind(value: unknown): MemoryKind | undefined {
+  if (typeof value !== "string") return undefined
+  const key = value.trim().toLowerCase().replace(/[\s\-]+/g, "_")
+  return KIND_ALIASES[key] ?? KIND_ALIASES[key.replace(/e?s$/, "")] ?? undefined
+}
 
 export interface MemoryRecord {
   readonly id: number
   readonly key: string | null
   readonly kind: MemoryKind
   readonly content: string
+  readonly title: string | null
+  readonly status: string | null
+  readonly category: string | null
+  readonly description: string | null
+  readonly goal: string | null
+  readonly topic: string | null
+  readonly trigger: string | null
+  readonly source: string
   readonly tags: readonly string[]
   readonly scope: string
   readonly session_id: string | null
@@ -36,12 +81,21 @@ export interface MemoryRecord {
   readonly updated_at: number
   readonly last_read_at: number | null
   readonly read_count: number
+  readonly completed_at: number | null
 }
 
 export interface MemoryInput {
   readonly key?: string | null
-  readonly kind?: MemoryKind
-  readonly content: string
+  readonly kind?: MemoryKind | string
+  readonly content?: string
+  readonly title?: string | null
+  readonly status?: string | null
+  readonly category?: string | null
+  readonly description?: string | null
+  readonly goal?: string | null
+  readonly topic?: string | null
+  readonly trigger?: string | null
+  readonly source?: string | null
   readonly tags?: readonly string[]
   readonly scope?: string
   readonly session_id?: string | null
@@ -50,25 +104,32 @@ export interface MemoryInput {
 }
 
 export interface MemoryQuery {
-  readonly kind?: MemoryKind
+  readonly kind?: MemoryKind | string
   readonly tag?: string
   readonly scope?: string | null
   readonly pinned?: boolean
   readonly query?: string
-  readonly include_content?: boolean
   readonly limit?: number
-  readonly max_chars?: number
 }
 
-export interface MemoryUpdate {
-  readonly key?: string | null
-  readonly kind?: MemoryKind
-  readonly content?: string
-  readonly tags?: readonly string[]
-  readonly scope?: string
-  readonly importance?: number
-  readonly pinned?: boolean
+export interface MemoryUpdate extends Partial<MemoryInput> {
   readonly touch?: boolean
+}
+
+export interface LegacyMemoryRow {
+  readonly id?: number
+  readonly key?: string | null
+  readonly kind?: string
+  readonly content?: string
+  readonly tags?: string | ReadonlyArray<string>
+  readonly scope?: string
+  readonly session_id?: string | null
+  readonly importance?: number
+  readonly pinned?: number | boolean
+  readonly created_at?: number
+  readonly updated_at?: number
+  readonly last_read_at?: number | null
+  readonly read_count?: number
 }
 
 interface SqliteStatement {
@@ -85,6 +146,17 @@ interface SqliteDatabase {
 
 interface SqliteModule {
   DatabaseSync: new (location: string, options?: Record<string, unknown>) => SqliteDatabase
+}
+
+interface TaskRowItem {
+  readonly position: number
+  readonly title: string
+  readonly status: TaskStatus
+  readonly notes: string | null
+}
+
+interface FullRecord extends MemoryRecord {
+  readonly readItems?: readonly TaskRowItem[]
 }
 
 const require = createRequire(import.meta.url)
@@ -125,52 +197,60 @@ export function defaultDatabasePath(): string {
   return path.join(dataHome, "opencode", "stayalive", "memory.db")
 }
 
-const SCHEMA_VERSION = 1
+const SCHEMA_VERSION = 2
 
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS meta (
-  key TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
+const REQUIREMENT_STATUSES = ["active", "in_progress", "fulfilled", "superseded", "cancelled"] as const
+const GOAL_STATUSES = ["active", "paused", "completed", "cancelled"] as const
+const TASK_LIST_STATUSES = ["active", "paused", "completed", "archived", "cancelled"] as const
 
-CREATE TABLE IF NOT EXISTS memories (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  key TEXT UNIQUE,
-  kind TEXT NOT NULL DEFAULT 'note',
-  content TEXT NOT NULL,
-  tags TEXT NOT NULL DEFAULT '[]',
-  scope TEXT NOT NULL DEFAULT 'global',
-  session_id TEXT,
-  importance INTEGER NOT NULL DEFAULT 3 CHECK (importance BETWEEN 1 AND 5),
-  pinned INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  last_read_at INTEGER,
-  read_count INTEGER NOT NULL DEFAULT 0
-);
+function normalizeStatus(kind: MemoryKind, value: unknown): string | null {
+  if (value === undefined || value === null) return null
+  const raw = String(value).trim().toLowerCase().replace(/[\s\-]+/g, "_")
+  if (!raw) return null
+  const alias =
+    raw === "done"
+      ? "completed"
+      : raw === "fulfill"
+        ? "fulfilled"
+        : raw === "archive"
+          ? "archived"
+          : raw === "canceled"
+            ? "cancelled"
+            : raw
+  if (kind === "requirement") {
+    if ((REQUIREMENT_STATUSES as readonly string[]).includes(alias)) return alias
+    if (alias === "completed") return "fulfilled"
+    if (alias === "pending") return "active"
+    return "active"
+  }
+  if (kind === "goal") {
+    if ((GOAL_STATUSES as readonly string[]).includes(alias)) return alias
+    if (alias === "fulfilled") return "completed"
+    return alias === "in_progress" ? "active" : "active"
+  }
+  if (kind === "task") {
+    if ((TASK_LIST_STATUSES as readonly string[]).includes(alias)) return alias
+    if (alias === "in_progress") return "active"
+    return "active"
+  }
+  return alias
+}
 
-CREATE INDEX IF NOT EXISTS idx_memories_kind ON memories(kind);
-CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(scope);
-CREATE INDEX IF NOT EXISTS idx_memories_pinned ON memories(pinned);
-CREATE INDEX IF NOT EXISTS idx_memories_updated ON memories(updated_at DESC);
-
-CREATE TABLE IF NOT EXISTS memory_reads (
-  memory_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
-  session_id TEXT NOT NULL,
-  read_at INTEGER NOT NULL,
-  PRIMARY KEY (memory_id, session_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_memory_reads_session ON memory_reads(session_id);
-`
+function defaultStatus(kind: MemoryKind): string | null {
+  if (kind === "requirement") return "active"
+  if (kind === "task") return "active"
+  if (kind === "goal") return "active"
+  return null
+}
 
 function parseTags(raw: unknown): string[] {
+  if (Array.isArray(raw)) return raw.filter((item): item is string => typeof item === "string")
   if (typeof raw !== "string") return []
   try {
     const value = JSON.parse(raw)
     return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []
   } catch {
-    return []
+    return raw.split(",").map((item) => item.trim()).filter(Boolean)
   }
 }
 
@@ -197,23 +277,262 @@ function clampImportance(value: number | undefined): number {
   return Math.max(1, Math.min(5, Math.round(value)))
 }
 
-function rowToRecord(row: Record<string, unknown>): MemoryRecord {
-  return {
-    id: Number(row.id),
-    key: row.key === null || row.key === undefined ? null : String(row.key),
-    kind: String(row.kind ?? "note") as MemoryKind,
-    content: String(row.content ?? ""),
-    tags: parseTags(row.tags),
-    scope: String(row.scope ?? "global"),
-    session_id: row.session_id === null || row.session_id === undefined ? null : String(row.session_id),
-    importance: Number(row.importance ?? 3),
-    pinned: Number(row.pinned ?? 0) === 1,
-    created_at: Number(row.created_at ?? 0),
-    updated_at: Number(row.updated_at ?? 0),
-    last_read_at:
-      row.last_read_at === null || row.last_read_at === undefined ? null : Number(row.last_read_at),
-    read_count: Number(row.read_count ?? 0),
+function asStringOrNull(value: unknown): string | null {
+  if (value === undefined || value === null) return null
+  const text = String(value)
+  return text.length > 0 ? text : null
+}
+
+function asNumber(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return value
+  if (typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))) return Number(value)
+  return undefined
+}
+
+function hasKey(input: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(input, key)
+}
+
+function deriveHeadingTitle(content: string): string | undefined {
+  const heading = /^\s*#{1,6}\s+(.+)$/m.exec(content)?.[1]?.trim()
+  return heading ? heading.slice(0, 140) : undefined
+}
+
+function deriveTitle(content: string): string | undefined {
+  const heading = deriveHeadingTitle(content)
+  if (heading) return heading
+  const firstLine = content.split("\n").map((line) => line.trim()).find((line) => line.length > 0)
+  return firstLine ? firstLine.slice(0, 140) : undefined
+}
+
+function deriveSkillName(key: string | null, content: string): string {
+  if (key) {
+    const part = key.split("/").filter(Boolean).at(-1)
+    if (part) return part.slice(0, 80)
   }
+  return deriveTitle(content)?.slice(0, 80) ?? "unnamed-skill"
+}
+
+function deriveSkillDescription(content: string): string {
+  const title = deriveTitle(content)
+  if (title) return title.slice(0, 200)
+  return content.replace(/\s+/g, " ").trim().slice(0, 200)
+}
+
+function tableExists(db: SqliteDatabase, name: string): boolean {
+  const row = db.prepare("SELECT name FROM sqlite_master WHERE type IN ('table','view') AND name = ?").get(name)
+  return Boolean(row)
+}
+
+const CREATE_META = `
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);`
+
+const CREATE_CORE_SCHEMA = `
+CREATE TABLE IF NOT EXISTS memory_index (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,
+  key TEXT UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS requirements (
+  id INTEGER PRIMARY KEY REFERENCES memory_index(id) ON DELETE CASCADE,
+  key TEXT UNIQUE,
+  title TEXT,
+  content TEXT NOT NULL,
+  priority INTEGER NOT NULL DEFAULT 3 CHECK(priority BETWEEN 1 AND 5),
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','in_progress','fulfilled','superseded','cancelled')),
+  scope TEXT NOT NULL DEFAULT 'global',
+  tags TEXT NOT NULL DEFAULT '[]',
+  session_id TEXT,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT 'manual',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  last_read_at INTEGER,
+  read_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS preferences (
+  id INTEGER PRIMARY KEY REFERENCES memory_index(id) ON DELETE CASCADE,
+  key TEXT UNIQUE,
+  content TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'general',
+  strength INTEGER NOT NULL DEFAULT 3 CHECK(strength BETWEEN 1 AND 5),
+  scope TEXT NOT NULL DEFAULT 'global',
+  tags TEXT NOT NULL DEFAULT '[]',
+  session_id TEXT,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT 'manual',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  last_read_at INTEGER,
+  read_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS important_info (
+  id INTEGER PRIMARY KEY REFERENCES memory_index(id) ON DELETE CASCADE,
+  key TEXT UNIQUE,
+  title TEXT,
+  topic TEXT,
+  content TEXT NOT NULL,
+  importance INTEGER NOT NULL DEFAULT 3 CHECK(importance BETWEEN 1 AND 5),
+  scope TEXT NOT NULL DEFAULT 'global',
+  tags TEXT NOT NULL DEFAULT '[]',
+  session_id TEXT,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT 'manual',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  last_read_at INTEGER,
+  read_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS key_memories (
+  id INTEGER PRIMARY KEY REFERENCES memory_index(id) ON DELETE CASCADE,
+  key TEXT UNIQUE,
+  title TEXT,
+  content TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'general',
+  importance INTEGER NOT NULL DEFAULT 3 CHECK(importance BETWEEN 1 AND 5),
+  scope TEXT NOT NULL DEFAULT 'global',
+  tags TEXT NOT NULL DEFAULT '[]',
+  session_id TEXT,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT 'manual',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  last_read_at INTEGER,
+  read_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS skills (
+  id INTEGER PRIMARY KEY REFERENCES memory_index(id) ON DELETE CASCADE,
+  key TEXT UNIQUE,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL,
+  trigger TEXT,
+  importance INTEGER NOT NULL DEFAULT 3 CHECK(importance BETWEEN 1 AND 5),
+  scope TEXT NOT NULL DEFAULT 'global',
+  tags TEXT NOT NULL DEFAULT '[]',
+  session_id TEXT,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  usage_count INTEGER NOT NULL DEFAULT 0,
+  last_used_at INTEGER,
+  source TEXT NOT NULL DEFAULT 'manual',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  last_read_at INTEGER,
+  read_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS goals (
+  id INTEGER PRIMARY KEY REFERENCES memory_index(id) ON DELETE CASCADE,
+  key TEXT UNIQUE,
+  title TEXT,
+  objective TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','paused','completed','cancelled')),
+  priority INTEGER NOT NULL DEFAULT 3 CHECK(priority BETWEEN 1 AND 5),
+  scope TEXT NOT NULL DEFAULT 'global',
+  tags TEXT NOT NULL DEFAULT '[]',
+  session_id TEXT,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT 'manual',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  completed_at INTEGER,
+  last_read_at INTEGER,
+  read_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS task_lists (
+  id INTEGER PRIMARY KEY REFERENCES memory_index(id) ON DELETE CASCADE,
+  key TEXT UNIQUE,
+  title TEXT NOT NULL,
+  description TEXT,
+  goal TEXT,
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','paused','completed','archived','cancelled')),
+  priority INTEGER NOT NULL DEFAULT 3 CHECK(priority BETWEEN 1 AND 5),
+  scope TEXT NOT NULL DEFAULT 'global',
+  tags TEXT NOT NULL DEFAULT '[]',
+  session_id TEXT,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT 'manual',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  completed_at INTEGER,
+  last_read_at INTEGER,
+  read_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS task_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  list_id INTEGER NOT NULL REFERENCES task_lists(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL DEFAULT 0,
+  title TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','in_progress','completed','cancelled')),
+  notes TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  completed_at INTEGER
+);`
+
+const CREATE_READS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS memory_reads (
+  memory_id INTEGER NOT NULL REFERENCES memory_index(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL,
+  read_at INTEGER NOT NULL,
+  PRIMARY KEY (memory_id, session_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_reads_session ON memory_reads(session_id);
+CREATE INDEX IF NOT EXISTS idx_index_kind ON memory_index(kind);
+CREATE INDEX IF NOT EXISTS idx_index_key ON memory_index(key);
+CREATE INDEX IF NOT EXISTS idx_req_scope ON requirements(scope);
+CREATE INDEX IF NOT EXISTS idx_req_pinned ON requirements(pinned);
+CREATE INDEX IF NOT EXISTS idx_pref_scope ON preferences(scope);
+CREATE INDEX IF NOT EXISTS idx_pref_pinned ON preferences(pinned);
+CREATE INDEX IF NOT EXISTS idx_info_scope ON important_info(scope);
+CREATE INDEX IF NOT EXISTS idx_info_pinned ON important_info(pinned);
+CREATE INDEX IF NOT EXISTS idx_keymem_scope ON key_memories(scope);
+CREATE INDEX IF NOT EXISTS idx_keymem_pinned ON key_memories(pinned);
+CREATE INDEX IF NOT EXISTS idx_skills_scope ON skills(scope);
+CREATE INDEX IF NOT EXISTS idx_goals_scope ON goals(scope);
+CREATE INDEX IF NOT EXISTS idx_tasklists_scope ON task_lists(scope);
+CREATE INDEX IF NOT EXISTS idx_tasklists_status ON task_lists(status);
+CREATE INDEX IF NOT EXISTS idx_taskitems_list ON task_items(list_id, position);`
+
+const TABLE_SELECT: Record<MemoryKind, string> = {
+  requirement: "SELECT *, priority AS importance FROM requirements",
+  preference: "SELECT *, strength AS importance FROM preferences",
+  important_info: "SELECT *, importance FROM important_info",
+  key_memory: "SELECT *, importance FROM key_memories",
+  skill: "SELECT *, name AS title FROM skills",
+  task: "SELECT *, priority AS importance FROM task_lists",
+  goal: "SELECT *, objective AS content FROM goals",
+}
+
+const TABLE_NAME: Record<MemoryKind, string> = {
+  requirement: "requirements",
+  preference: "preferences",
+  important_info: "important_info",
+  key_memory: "key_memories",
+  skill: "skills",
+  task: "task_lists",
+  goal: "goals",
+}
+
+const TABLE_ORDER: Record<MemoryKind, string> = {
+  requirement: "priority",
+  preference: "strength",
+  important_info: "importance",
+  key_memory: "importance",
+  skill: "importance",
+  task: "priority",
+  goal: "priority",
 }
 
 export class MemoryStore {
@@ -238,13 +557,144 @@ export class MemoryStore {
     db.exec("PRAGMA foreign_keys = ON")
     db.exec("PRAGMA busy_timeout = 5000")
     if (!isMemory) db.exec("PRAGMA journal_mode = WAL")
-    db.exec(SCHEMA)
+    db.exec(CREATE_META)
+    db.exec(CREATE_CORE_SCHEMA)
+    this.migrateLegacy(db)
+    db.exec(CREATE_READS_SCHEMA)
     const current = db.prepare("SELECT value FROM meta WHERE key = ?").get("schema_version")
-    if (!current) {
-      db.prepare("INSERT INTO meta(key, value) VALUES(?, ?)").run("schema_version", String(SCHEMA_VERSION))
+    const version = current ? Number(String(current.value ?? "0")) : 0
+    if (!current || version < SCHEMA_VERSION) {
+      db.prepare(
+        "INSERT INTO meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      ).run(String(SCHEMA_VERSION))
     }
     this.db = db
     return db
+  }
+
+  private transaction<T>(fn: () => T): T {
+    const db = this.connection()
+    db.exec("BEGIN IMMEDIATE")
+    try {
+      const result = fn()
+      db.exec("COMMIT")
+      return result
+    } catch (error) {
+      try {
+        db.exec("ROLLBACK")
+      } catch {
+        // ignore rollback failures
+      }
+      throw error
+    }
+  }
+
+  private migrateLegacy(db: SqliteDatabase): void {
+    if (!tableExists(db, "memories")) return
+    const rows = db.prepare("SELECT * FROM memories").all() as LegacyMemoryRow[]
+    let reads: { memory_id?: number; session_id?: string; read_at?: number }[] = []
+    if (tableExists(db, "memory_reads")) {
+      reads = db.prepare("SELECT memory_id, session_id, read_at FROM memory_reads").all() as typeof reads
+    }
+    db.exec("DROP TABLE IF EXISTS memory_reads")
+    db.exec("DROP TABLE IF EXISTS memories")
+    db.exec("DELETE FROM meta WHERE key = 'schema_version'")
+    db.exec(CREATE_READS_SCHEMA)
+
+    const migrate = () => {
+      for (const row of rows) {
+        const oldId = asNumber(row.id)
+        if (oldId === undefined) continue
+        const kind = normalizeKind(row.kind ?? "note") ?? "key_memory"
+        const now = asNumber(row.created_at) ?? Date.now()
+        const updated = asNumber(row.updated_at) ?? now
+        const content = typeof row.content === "string" ? row.content.trim() : ""
+        const key = normalizeKey(row.key)
+        try {
+          db.prepare("INSERT INTO memory_index(id, kind, key) VALUES(?, ?, ?)").run(oldId, kind, key)
+        } catch {
+          continue
+        }
+        const full = this.buildLegacyRecord(oldId, kind, key, content, row, now, updated)
+        this.insertRow(db, full)
+      }
+      for (const read of reads) {
+        const memoryId = asNumber(read.memory_id)
+        if (memoryId === undefined || !read.session_id || !asNumber(read.read_at)) continue
+        const exists = db.prepare("SELECT id FROM memory_index WHERE id = ?").get(memoryId)
+        if (!exists) continue
+        db.prepare(
+          "INSERT OR REPLACE INTO memory_reads(memory_id, session_id, read_at) VALUES(?, ?, ?)",
+        ).run(memoryId, String(read.session_id), Number(read.read_at))
+      }
+    }
+    db.exec("BEGIN IMMEDIATE")
+    try {
+      migrate()
+      db.exec("COMMIT")
+    } catch (error) {
+      db.exec("ROLLBACK")
+      throw error
+    }
+  }
+
+  private buildLegacyRecord(
+    id: number,
+    kind: MemoryKind,
+    key: string | null,
+    content: string,
+    row: LegacyMemoryRow,
+    now: number,
+    updated: number,
+  ): FullRecord {
+    const tags = normalizeTags(parseTags(row.tags))
+    const scope = typeof row.scope === "string" && row.scope.trim() ? row.scope.trim() : "global"
+    const sessionId = typeof row.session_id === "string" && row.session_id ? row.session_id : null
+    const importance = clampImportance(asNumber(row.importance))
+    const pinned = asNumber(row.pinned) === 1 || row.pinned === true
+    const titleFromContent = deriveTitle(content)
+    const title =
+      kind === "skill"
+        ? deriveSkillName(key, content)
+        : kind === "task"
+          ? key ?? deriveHeadingTitle(content) ?? `Task list ${id}`
+          : titleFromContent ?? null
+    const full: FullRecord = {
+      id,
+      key,
+      kind,
+      content,
+      title,
+      status: kind === "requirement" || kind === "task" || kind === "goal" ? "active" : null,
+      category: kind === "preference" || kind === "key_memory" ? "general" : null,
+      description: kind === "skill" ? deriveSkillDescription(content) : null,
+      goal: null,
+      topic: null,
+      trigger: null,
+      source: "migrated",
+      tags,
+      scope,
+      session_id: sessionId,
+      importance,
+      pinned,
+      created_at: now,
+      updated_at: updated,
+      last_read_at: asNumber(row.last_read_at) ?? null,
+      read_count: asNumber(row.read_count) ?? 0,
+      completed_at: null,
+    }
+    if (kind === "task") return { ...full, readItems: this.taskItemsFromContent(content) }
+    return full
+  }
+
+  private taskItemsFromContent(content: string): TaskRowItem[] {
+    const parsed = parseTaskContent(content)
+    return parsed.map((item) => ({
+      position: item.index,
+      title: item.text,
+      status: item.status,
+      notes: null,
+    }))
   }
 
   close(): void {
@@ -256,121 +706,716 @@ export class MemoryStore {
     }
   }
 
-  upsert(input: MemoryInput): MemoryRecord {
-    const db = this.connection()
+  private rowToFull(db: SqliteDatabase, kind: MemoryKind, row: Record<string, unknown>): FullRecord {
+    const tags = parseTags(row.tags)
+    let items: TaskRowItem[] | undefined
+    let content = String(row.content ?? "")
+    if (kind === "task") {
+      const itemRows = db
+        .prepare("SELECT position, title, status, notes FROM task_items WHERE list_id = ? ORDER BY position ASC")
+        .all(Number(row.id)) as Record<string, unknown>[]
+      items = itemRows.map((itemRow) => ({
+        position: Number(itemRow.position ?? 0),
+        title: String(itemRow.title ?? ""),
+        status: String(itemRow.status ?? "pending") as TaskStatus,
+        notes: asStringOrNull(itemRow.notes),
+      }))
+      content = renderTaskContent(items.map((item) => ({ text: item.title, status: item.status })))
+    }
+    return {
+      id: Number(row.id),
+      key: row.key === null || row.key === undefined ? null : String(row.key),
+      kind,
+      content,
+      title: asStringOrNull(row.title),
+      status: asStringOrNull(row.status),
+      category: asStringOrNull(row.category),
+      description: asStringOrNull(row.description),
+      goal: asStringOrNull(row.goal),
+      topic: asStringOrNull(row.topic),
+      trigger: asStringOrNull(row.trigger),
+      source: typeof row.source === "string" && row.source ? row.source : "manual",
+      tags,
+      scope: typeof row.scope === "string" && row.scope ? row.scope : "global",
+      session_id: row.session_id === null || row.session_id === undefined ? null : String(row.session_id),
+      importance: clampImportance(asNumber(row.importance)),
+      pinned: asNumber(row.pinned) === 1,
+      created_at: asNumber(row.created_at) ?? 0,
+      updated_at: asNumber(row.updated_at) ?? 0,
+      last_read_at: asNumber(row.last_read_at) ?? null,
+      read_count: asNumber(row.read_count) ?? 0,
+      completed_at: asNumber(row.completed_at) ?? null,
+      readItems: items,
+    }
+  }
+
+  private readRows(db: SqliteDatabase, kind: MemoryKind, where?: string, params?: unknown[], limit?: number): FullRecord[] {
+    const sqlBase = `${TABLE_SELECT[kind]}${where ? ` WHERE ${where}` : ""} ORDER BY pinned DESC, ${TABLE_ORDER[kind]} DESC, updated_at DESC${limit !== undefined ? " LIMIT ?" : ""}`
+    const finalParams = limit !== undefined ? [...(params ?? []), limit] : [...(params ?? [])]
+    const rows = db.prepare(sqlBase).all(...finalParams) as Record<string, unknown>[]
+    return rows.map((row) => this.rowToFull(db, kind, row))
+  }
+
+  private insertRow(db: SqliteDatabase, record: FullRecord): void {
+    const tags = JSON.stringify(record.tags)
+    switch (record.kind) {
+      case "requirement":
+        db.prepare(
+          `INSERT INTO requirements(id,key,title,content,priority,status,scope,tags,session_id,pinned,source,created_at,updated_at,last_read_at,read_count)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        ).run(
+          record.id,
+          record.key,
+          record.title,
+          record.content,
+          record.importance,
+          record.status ?? "active",
+          record.scope,
+          tags,
+          record.session_id,
+          record.pinned ? 1 : 0,
+          record.source,
+          record.created_at,
+          record.updated_at,
+          record.last_read_at,
+          record.read_count,
+        )
+        return
+      case "preference":
+        db.prepare(
+          `INSERT INTO preferences(id,key,content,category,strength,scope,tags,session_id,pinned,source,created_at,updated_at,last_read_at,read_count)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        ).run(
+          record.id,
+          record.key,
+          record.content,
+          record.category ?? "general",
+          record.importance,
+          record.scope,
+          tags,
+          record.session_id,
+          record.pinned ? 1 : 0,
+          record.source,
+          record.created_at,
+          record.updated_at,
+          record.last_read_at,
+          record.read_count,
+        )
+        return
+      case "important_info":
+        db.prepare(
+          `INSERT INTO important_info(id,key,title,topic,content,importance,scope,tags,session_id,pinned,source,created_at,updated_at,last_read_at,read_count)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        ).run(
+          record.id,
+          record.key,
+          record.title,
+          record.topic,
+          record.content,
+          record.importance,
+          record.scope,
+          tags,
+          record.session_id,
+          record.pinned ? 1 : 0,
+          record.source,
+          record.created_at,
+          record.updated_at,
+          record.last_read_at,
+          record.read_count,
+        )
+        return
+      case "key_memory":
+        db.prepare(
+          `INSERT INTO key_memories(id,key,title,content,category,importance,scope,tags,session_id,pinned,source,created_at,updated_at,last_read_at,read_count)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        ).run(
+          record.id,
+          record.key,
+          record.title,
+          record.content,
+          record.category ?? "general",
+          record.importance,
+          record.scope,
+          tags,
+          record.session_id,
+          record.pinned ? 1 : 0,
+          record.source,
+          record.created_at,
+          record.updated_at,
+          record.last_read_at,
+          record.read_count,
+        )
+        return
+      case "skill":
+        db.prepare(
+          `INSERT INTO skills(id,key,name,description,content,trigger,importance,scope,tags,session_id,pinned,source,created_at,updated_at,last_read_at,read_count)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        ).run(
+          record.id,
+          record.key,
+          record.title ?? deriveSkillName(record.key, record.content),
+          record.description ?? deriveSkillDescription(record.content),
+          record.content,
+          record.trigger,
+          record.importance,
+          record.scope,
+          tags,
+          record.session_id,
+          record.pinned ? 1 : 0,
+          record.source,
+          record.created_at,
+          record.updated_at,
+          record.last_read_at,
+          record.read_count,
+        )
+        return
+      case "task":
+        db.prepare(
+          `INSERT INTO task_lists(id,key,title,description,goal,status,priority,scope,tags,session_id,pinned,source,created_at,updated_at,completed_at,last_read_at,read_count)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        ).run(
+          record.id,
+          record.key,
+          record.title ?? record.key ?? `Task list ${record.id}`,
+          record.description,
+          record.goal,
+          record.status ?? "active",
+          record.importance,
+          record.scope,
+          tags,
+          record.session_id,
+          record.pinned ? 1 : 0,
+          record.source,
+          record.created_at,
+          record.updated_at,
+          record.completed_at,
+          record.last_read_at,
+          record.read_count,
+        )
+        this.saveTaskItems(db, record.id, record.readItems ?? this.taskItemsFromContent(record.content), record.created_at)
+        return
+      case "goal":
+        db.prepare(
+          `INSERT INTO goals(id,key,title,objective,status,priority,scope,tags,session_id,pinned,source,created_at,updated_at,completed_at,last_read_at,read_count)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        ).run(
+          record.id,
+          record.key,
+          record.title,
+          record.content,
+          record.status ?? "active",
+          record.importance,
+          record.scope,
+          tags,
+          record.session_id,
+          record.pinned ? 1 : 0,
+          record.source,
+          record.created_at,
+          record.updated_at,
+          record.completed_at,
+          record.last_read_at,
+          record.read_count,
+        )
+        return
+    }
+  }
+
+  private updateRow(db: SqliteDatabase, record: FullRecord): void {
+    const tags = JSON.stringify(record.tags)
+    switch (record.kind) {
+      case "requirement":
+        db.prepare(
+          `UPDATE requirements SET key=?,title=?,content=?,priority=?,status=?,scope=?,tags=?,session_id=?,pinned=?,source=?,created_at=?,updated_at=?,last_read_at=?,read_count=? WHERE id=?`,
+        ).run(
+          record.key,
+          record.title,
+          record.content,
+          record.importance,
+          record.status ?? "active",
+          record.scope,
+          tags,
+          record.session_id,
+          record.pinned ? 1 : 0,
+          record.source,
+          record.created_at,
+          record.updated_at,
+          record.last_read_at,
+          record.read_count,
+          record.id,
+        )
+        return
+      case "preference":
+        db.prepare(
+          `UPDATE preferences SET key=?,content=?,category=?,strength=?,scope=?,tags=?,session_id=?,pinned=?,source=?,created_at=?,updated_at=?,last_read_at=?,read_count=? WHERE id=?`,
+        ).run(
+          record.key,
+          record.content,
+          record.category ?? "general",
+          record.importance,
+          record.scope,
+          tags,
+          record.session_id,
+          record.pinned ? 1 : 0,
+          record.source,
+          record.created_at,
+          record.updated_at,
+          record.last_read_at,
+          record.read_count,
+          record.id,
+        )
+        return
+      case "important_info":
+        db.prepare(
+          `UPDATE important_info SET key=?,title=?,topic=?,content=?,importance=?,scope=?,tags=?,session_id=?,pinned=?,source=?,created_at=?,updated_at=?,last_read_at=?,read_count=? WHERE id=?`,
+        ).run(
+          record.key,
+          record.title,
+          record.topic,
+          record.content,
+          record.importance,
+          record.scope,
+          tags,
+          record.session_id,
+          record.pinned ? 1 : 0,
+          record.source,
+          record.created_at,
+          record.updated_at,
+          record.last_read_at,
+          record.read_count,
+          record.id,
+        )
+        return
+      case "key_memory":
+        db.prepare(
+          `UPDATE key_memories SET key=?,title=?,content=?,category=?,importance=?,scope=?,tags=?,session_id=?,pinned=?,source=?,created_at=?,updated_at=?,last_read_at=?,read_count=? WHERE id=?`,
+        ).run(
+          record.key,
+          record.title,
+          record.content,
+          record.category ?? "general",
+          record.importance,
+          record.scope,
+          tags,
+          record.session_id,
+          record.pinned ? 1 : 0,
+          record.source,
+          record.created_at,
+          record.updated_at,
+          record.last_read_at,
+          record.read_count,
+          record.id,
+        )
+        return
+      case "skill":
+        db.prepare(
+          `UPDATE skills SET key=?,name=?,description=?,content=?,trigger=?,importance=?,scope=?,tags=?,session_id=?,pinned=?,source=?,created_at=?,updated_at=?,last_read_at=?,read_count=? WHERE id=?`,
+        ).run(
+          record.key,
+          record.title ?? deriveSkillName(record.key, record.content),
+          record.description ?? deriveSkillDescription(record.content),
+          record.content,
+          record.trigger,
+          record.importance,
+          record.scope,
+          tags,
+          record.session_id,
+          record.pinned ? 1 : 0,
+          record.source,
+          record.created_at,
+          record.updated_at,
+          record.last_read_at,
+          record.read_count,
+          record.id,
+        )
+        return
+      case "task":
+        db.prepare(
+          `UPDATE task_lists SET key=?,title=?,description=?,goal=?,status=?,priority=?,scope=?,tags=?,session_id=?,pinned=?,source=?,created_at=?,updated_at=?,completed_at=?,last_read_at=?,read_count=? WHERE id=?`,
+        ).run(
+          record.key,
+          record.title ?? record.key ?? `Task list ${record.id}`,
+          record.description,
+          record.goal,
+          record.status ?? "active",
+          record.importance,
+          record.scope,
+          tags,
+          record.session_id,
+          record.pinned ? 1 : 0,
+          record.source,
+          record.created_at,
+          record.updated_at,
+          record.completed_at,
+          record.last_read_at,
+          record.read_count,
+          record.id,
+        )
+        this.saveTaskItems(db, record.id, record.readItems ?? this.taskItemsFromContent(record.content), record.created_at)
+        return
+      case "goal":
+        db.prepare(
+          `UPDATE goals SET key=?,title=?,objective=?,status=?,priority=?,scope=?,tags=?,session_id=?,pinned=?,source=?,created_at=?,updated_at=?,completed_at=?,last_read_at=?,read_count=? WHERE id=?`,
+        ).run(
+          record.key,
+          record.title,
+          record.content,
+          record.status ?? "active",
+          record.importance,
+          record.scope,
+          tags,
+          record.session_id,
+          record.pinned ? 1 : 0,
+          record.source,
+          record.created_at,
+          record.updated_at,
+          record.completed_at,
+          record.last_read_at,
+          record.read_count,
+          record.id,
+        )
+        return
+    }
+  }
+
+  private saveTaskItems(db: SqliteDatabase, listId: number, items: readonly TaskRowItem[], createdAt: number): void {
+    db.prepare("DELETE FROM task_items WHERE list_id = ?").run(listId)
+    const now = Date.now()
+    items.forEach((item, position) => {
+      db.prepare(
+        "INSERT INTO task_items(list_id, position, title, status, notes, created_at, updated_at, completed_at) VALUES(?,?,?,?,?,?,?,?)",
+      ).run(
+        listId,
+        position,
+        item.title,
+        item.status,
+        item.notes,
+        createdAt || now,
+        now,
+        item.status === "completed" ? now : null,
+      )
+    })
+  }
+
+  private fullFromDefaults(input: MemoryInput, kind: MemoryKind): FullRecord {
     const now = Date.now()
     const key = normalizeKey(input.key)
-    const kind = input.kind ?? "note"
+    const content = typeof input.content === "string" ? input.content.trim() : ""
+    if (!content && kind !== "task") throw new Error("Memory content must not be empty")
     const tags = normalizeTags(input.tags)
-    const scope = (input.scope ?? "global").trim() || "global"
+    const scope = typeof input.scope === "string" && input.scope.trim() ? input.scope.trim() : "global"
     const importance = clampImportance(input.importance)
-    const pinned = input.pinned ? 1 : 0
-    const content = input.content.trim()
-    if (!content) throw new Error("Memory content must not be empty")
+    const title =
+      input.title !== undefined && input.title !== null && String(input.title).trim() !== ""
+        ? String(input.title).trim()
+        : kind === "skill"
+          ? deriveSkillName(key, content)
+          : kind === "task"
+            ? deriveHeadingTitle(content) ?? null
+            : deriveTitle(content) ?? null
+    return {
+      id: 0,
+      key,
+      kind,
+      content,
+      title,
+      status: normalizeStatus(kind, input.status ?? defaultStatus(kind)),
+      category:
+        input.category !== undefined && input.category !== null && String(input.category).trim() !== ""
+          ? String(input.category).trim().toLowerCase()
+          : kind === "preference" || kind === "key_memory"
+            ? "general"
+            : null,
+      description:
+        input.description !== undefined && input.description !== null && String(input.description).trim() !== ""
+          ? String(input.description).trim()
+          : kind === "skill"
+            ? deriveSkillDescription(content)
+            : null,
+      goal: input.goal !== undefined && input.goal !== null && String(input.goal).trim() !== "" ? String(input.goal).trim() : null,
+      topic: input.topic !== undefined && input.topic !== null && String(input.topic).trim() !== "" ? String(input.topic).trim() : null,
+      trigger:
+        input.trigger !== undefined && input.trigger !== null && String(input.trigger).trim() !== ""
+          ? String(input.trigger).trim()
+          : null,
+      source:
+        input.source !== undefined && input.source !== null && String(input.source).trim() !== ""
+          ? String(input.source).trim()
+          : "manual",
+      tags,
+      scope,
+      session_id: input.session_id ?? null,
+      importance,
+      pinned: Boolean(input.pinned),
+      created_at: now,
+      updated_at: now,
+      last_read_at: null,
+      read_count: 0,
+      completed_at: null,
+      readItems: kind === "task" ? this.taskItemsFromContent(content) : undefined,
+    }
+  }
+
+  private mergeInput(existing: FullRecord, input: MemoryInput | MemoryUpdate): FullRecord {
+    const kind = normalizeKind(input.kind) ?? existing.kind
+    const now = Date.now()
+    const content = input.content !== undefined ? String(input.content).trim() : existing.content
+    if (!content && kind !== "task") throw new Error("Memory content must not be empty")
+    const contentChanged = kind !== existing.kind || content !== existing.content
+    const kindChanged = kind !== existing.kind
+
+    let key = existing.key
+    if (hasKey(input, "key")) key = normalizeKey(input.key)
+
+    const titleValue = hasKey(input, "title") ? input.title : undefined
+    let title =
+      titleValue !== undefined
+        ? titleValue !== null && String(titleValue).trim() !== ""
+          ? String(titleValue).trim()
+          : null
+        : existing.title
+    if (kind === "skill") title = title ?? deriveSkillName(key, content)
+    if (kind === "task") title = title ?? key ?? existing.title ?? `Task list ${existing.id}`
+
+    const statusValue = hasKey(input, "status") ? input.status : undefined
+    let status =
+      statusValue !== undefined
+        ? normalizeStatus(kind, statusValue ?? defaultStatus(kind))
+        : kindChanged
+          ? normalizeStatus(kind, defaultStatus(kind))
+          : existing.status ?? normalizeStatus(kind, defaultStatus(kind))
+    if (kind === "requirement" && status === "completed") status = "fulfilled"
+    if ((kind === "goal" || kind === "task") && status === "fulfilled") status = "completed"
+
+    const completedAt =
+      kind === existing.kind && existing.completed_at !== null
+        ? existing.completed_at
+        : status === "completed" || status === "fulfilled"
+          ? now
+          : null
+
+    const tags = input.tags !== undefined ? normalizeTags(input.tags) : existing.tags
+    const scope =
+      input.scope !== undefined && String(input.scope).trim() !== ""
+        ? String(input.scope).trim()
+        : existing.scope
+    const sessionId = hasKey(input, "session_id") ? input.session_id ?? null : existing.session_id
+    const importance =
+      input.importance !== undefined ? clampImportance(input.importance) : existing.importance
+    const pinned =
+      input.pinned !== undefined ? Boolean(input.pinned) : existing.pinned
+    const source =
+      input.source !== undefined && input.source !== null && String(input.source).trim() !== ""
+        ? String(input.source).trim()
+        : existing.source
+
+    let items: readonly TaskRowItem[] | undefined
+    if (kind === "task") {
+      if (kindChanged || contentChanged) items = this.taskItemsFromContent(content)
+      else items = existing.readItems ?? this.taskItemsFromContent(existing.content)
+    }
+
+    let description = existing.description
+    if (hasKey(input, "description")) {
+      description =
+        input.description !== undefined && input.description !== null && String(input.description).trim() !== ""
+          ? String(input.description).trim()
+          : null
+    }
+    if (kind === "skill") description = description ?? deriveSkillDescription(content)
+
+    const goalValue = hasKey(input, "goal") ? input.goal : undefined
+    const goal =
+      goalValue !== undefined
+        ? goalValue !== null && String(goalValue).trim() !== ""
+          ? String(goalValue).trim()
+          : null
+        : existing.goal
+    const topicValue = hasKey(input, "topic") ? input.topic : undefined
+    const topic =
+      topicValue !== undefined
+        ? topicValue !== null && String(topicValue).trim() !== ""
+          ? String(topicValue).trim()
+          : null
+        : existing.topic
+    const triggerValue = hasKey(input, "trigger") ? input.trigger : undefined
+    const trigger =
+      triggerValue !== undefined
+        ? triggerValue !== null && String(triggerValue).trim() !== ""
+          ? String(triggerValue).trim()
+          : null
+        : existing.trigger
+    const categoryValue = hasKey(input, "category") ? input.category : undefined
+    let category =
+      categoryValue !== undefined
+        ? categoryValue !== null && String(categoryValue).trim() !== ""
+          ? String(categoryValue).trim().toLowerCase()
+          : null
+        : existing.category
+    if ((kind === "preference" || kind === "key_memory") && !category) category = "general"
+
+    return {
+      id: existing.id,
+      key,
+      kind,
+      content,
+      title,
+      status,
+      category,
+      description,
+      goal,
+      topic,
+      trigger,
+      source,
+      tags,
+      scope,
+      session_id: sessionId,
+      importance,
+      pinned,
+      created_at: existing.created_at,
+      updated_at: now,
+      last_read_at: existing.last_read_at,
+      read_count: existing.read_count,
+      completed_at: completedAt,
+      readItems: items,
+    }
+  }
+
+  private checkKeyAvailable(db: SqliteDatabase, key: string | null, exceptId?: number): void {
+    if (!key) return
+    const clash = db.prepare("SELECT id FROM memory_index WHERE key = ?").get(key)
+    if (clash && Number(clash.id) !== exceptId) throw new Error(`Memory key already exists: ${key}`)
+  }
+
+  private persistFull(db: SqliteDatabase, record: FullRecord, previousKind?: MemoryKind): void {
+    this.checkKeyAvailable(db, record.key, record.id)
+    if (previousKind !== undefined && previousKind !== record.kind) {
+      db.prepare(`DELETE FROM ${TABLE_NAME[previousKind]} WHERE id = ?`).run(record.id)
+      db.prepare("UPDATE memory_index SET kind = ?, key = ? WHERE id = ?").run(record.kind, record.key, record.id)
+      this.insertRow(db, record)
+      return
+    }
+    if (previousKind === undefined) {
+      db.prepare("INSERT INTO memory_index(kind, key) VALUES(?, ?)").run(record.kind, record.key)
+      this.insertRow(db, { ...record, id: record.id })
+      return
+    }
+    db.prepare("UPDATE memory_index SET kind = ?, key = ? WHERE id = ?").run(record.kind, record.key, record.id)
+    this.updateRow(db, record)
+  }
+
+  upsert(input: MemoryInput): MemoryRecord {
+    const db = this.connection()
+    const kindFromInput = normalizeKind(input.kind)
+    if (input.kind !== undefined && kindFromInput === undefined)
+      throw new Error(`Unknown memory kind: ${String(input.kind)}`)
+    const key = normalizeKey(input.key)
 
     if (key !== null) {
-      const existingRow = db.prepare("SELECT * FROM memories WHERE key = ?").get(key)
-      if (existingRow) {
-        const existing = rowToRecord(existingRow)
-        const mergedKind = input.kind ?? existing.kind
-        const mergedTags = input.tags !== undefined ? tags : existing.tags
-        const mergedScope = input.scope !== undefined && input.scope.trim() !== "" ? scope : existing.scope
-        const mergedImportance =
-          input.importance !== undefined ? importance : existing.importance
-        const mergedPinned = input.pinned !== undefined ? pinned : existing.pinned ? 1 : 0
-        db.prepare(
-          `UPDATE memories SET kind = ?, content = ?, tags = ?, scope = ?, importance = ?, pinned = ?, updated_at = ?
-           WHERE id = ?`,
-        ).run(
-          mergedKind,
-          content,
-          JSON.stringify(mergedTags),
-          mergedScope,
-          mergedImportance,
-          mergedPinned,
-          now,
-          existing.id,
+      const existing = this.getByKey(key)
+      if (existing) {
+        return (
+          this.update(existing.id, {
+            ...input,
+            ...(kindFromInput !== undefined ? { kind: kindFromInput } : {}),
+            key,
+          }) ?? existing
         )
-        if (input.session_id !== undefined && input.session_id !== null) {
-          db.prepare("UPDATE memories SET session_id = ? WHERE id = ?").run(input.session_id, existing.id)
-        }
-        return this.getById(existing.id)!
       }
     }
 
-    const result = db
-      .prepare(
-        `INSERT INTO memories(key, kind, content, tags, scope, session_id, importance, pinned, created_at, updated_at)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        key,
-        kind,
-        content,
-        JSON.stringify(tags),
-        scope,
-        input.session_id ?? null,
-        importance,
-        pinned,
-        now,
-        now,
-      )
-    return this.getById(Number(result.lastInsertRowid))!
+    const kind = kindFromInput ?? "key_memory"
+    const draft = this.fullFromDefaults({ ...input, kind }, kind)
+    const created = this.transaction(() => {
+      const indexResult = db.prepare("INSERT INTO memory_index(kind, key) VALUES(?, ?)").run(kind, draft.key)
+      const id = Number(indexResult.lastInsertRowid)
+      const withId: FullRecord = { ...draft, id }
+      if (kind === "task" && !withId.title) {
+        ;(withId as { title: string | null }).title = withId.key ?? `Task list ${id}`
+      }
+      this.insertRow(db, withId)
+      return withId.id
+    })
+    const saved = this.getFullById(db, created)
+    if (!saved) throw new Error("failed to save memory")
+    return this.toFacade(saved)
+  }
+
+  private getIndex(db: SqliteDatabase, id?: number, key?: string): { id: number; kind: MemoryKind } | undefined {
+    if (id !== undefined) {
+      const row = db.prepare("SELECT id, kind FROM memory_index WHERE id = ?").get(id)
+      if (!row) return undefined
+      const kind = normalizeKind(row.kind)
+      if (!kind) return undefined
+      return { id: Number(row.id), kind }
+    }
+    if (key !== undefined) {
+      const row = db.prepare("SELECT id, kind FROM memory_index WHERE key = ?").get(key)
+      if (!row) return undefined
+      const kind = normalizeKind(row.kind)
+      if (!kind) return undefined
+      return { id: Number(row.id), kind }
+    }
+    return undefined
+  }
+
+  private getFullById(db: SqliteDatabase, id: number): FullRecord | undefined {
+    const index = this.getIndex(db, id)
+    if (!index) return undefined
+    const rows = this.readRows(db, index.kind, "id = ?", [id], undefined)
+    return rows[0]
+  }
+
+  private getFull(id: number): FullRecord | undefined {
+    return this.getFullById(this.connection(), id)
+  }
+
+  private toFacade(record: FullRecord): MemoryRecord {
+    const { readItems: _items, ...facade } = record
+    return facade
   }
 
   getById(id: number): MemoryRecord | undefined {
-    const row = this.connection().prepare("SELECT * FROM memories WHERE id = ?").get(id)
-    return row ? rowToRecord(row) : undefined
+    const record = this.getFull(id)
+    return record ? this.toFacade({ ...record }) : undefined
   }
 
   getByKey(key: string): MemoryRecord | undefined {
-    const row = this.connection().prepare("SELECT * FROM memories WHERE key = ?").get(key)
-    return row ? rowToRecord(row) : undefined
+    const db = this.connection()
+    const index = this.getIndex(db, undefined, key)
+    if (!index) return undefined
+    const record = this.getFullById(db, index.id)
+    return record ? this.toFacade({ ...record }) : undefined
   }
 
   update(id: number, patch: MemoryUpdate): MemoryRecord | undefined {
     const db = this.connection()
-    const existing = this.getById(id)
-    if (!existing) return undefined
-    const now = Date.now()
-
-    let key = existing.key
-    if ("key" in patch) {
-      const nextKey = normalizeKey(patch.key)
-      if (nextKey !== existing.key) {
-        if (nextKey !== null) {
-          const clash = db.prepare("SELECT id FROM memories WHERE key = ? AND id != ?").get(nextKey, id)
-          if (clash) throw new Error(`Memory key already exists: ${nextKey}`)
-        }
-        key = nextKey
+    const createdId = this.transaction(() => {
+      const existingFull = this.getFullById(db, id)
+      if (!existingFull) return undefined
+      const merged = this.mergeInput(existingFull, patch)
+      this.persistFull(db, merged, existingFull.kind)
+      if (patch.touch) {
+        const now = Date.now()
+        db.prepare(`UPDATE ${TABLE_NAME[merged.kind]} SET last_read_at = ?, read_count = read_count + 1 WHERE id = ?`).run(
+          now,
+          id,
+        )
       }
-    }
-
-    const kind = patch.kind ?? existing.kind
-    const content = patch.content !== undefined ? patch.content.trim() : existing.content
-    if (!content) throw new Error("Memory content must not be empty")
-    const tags = patch.tags !== undefined ? normalizeTags(patch.tags) : existing.tags
-    const scope = patch.scope !== undefined ? patch.scope.trim() || "global" : existing.scope
-    const importance = patch.importance !== undefined ? clampImportance(patch.importance) : existing.importance
-    const pinned = patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : existing.pinned ? 1 : 0
-
-    db.prepare(
-      `UPDATE memories SET key = ?, kind = ?, content = ?, tags = ?, scope = ?, importance = ?, pinned = ?, updated_at = ?
-       WHERE id = ?`,
-    ).run(key, kind, content, JSON.stringify(tags), scope, importance, pinned, now, id)
-
-    if (patch.touch) this.markRead(id)
-    return this.getById(id)
+      return id
+    })
+    if (createdId === undefined) return undefined
+    const updated = this.getById(createdId)
+    return updated
   }
 
   delete(id?: number, key?: string): boolean {
     const db = this.connection()
     if (id !== undefined) {
-      const result = db.prepare("DELETE FROM memories WHERE id = ?").run(id)
+      const result = db.prepare("DELETE FROM memory_index WHERE id = ?").run(id)
       return Number(result.changes ?? 0) > 0
     }
     if (key !== undefined) {
-      const result = db.prepare("DELETE FROM memories WHERE key = ?").run(key)
+      const result = db.prepare("DELETE FROM memory_index WHERE key = ?").run(key)
       return Number(result.changes ?? 0) > 0
     }
     return false
@@ -378,14 +1423,16 @@ export class MemoryStore {
 
   markRead(id: number, sessionId?: string): MemoryRecord | undefined {
     const db = this.connection()
+    const index = this.getIndex(db, id)
+    if (!index) return undefined
     const now = Date.now()
-    const record = this.getById(id)
-    if (!record) return undefined
-    db.prepare("UPDATE memories SET last_read_at = ?, read_count = read_count + 1 WHERE id = ?").run(now, id)
+    db.prepare(`UPDATE ${TABLE_NAME[index.kind]} SET last_read_at = ?, read_count = read_count + 1 WHERE id = ?`).run(
+      now,
+      id,
+    )
     if (sessionId) {
       db.prepare(
-        `INSERT INTO memory_reads(memory_id, session_id, read_at) VALUES(?, ?, ?)
-         ON CONFLICT(memory_id, session_id) DO UPDATE SET read_at = excluded.read_at`,
+        "INSERT INTO memory_reads(memory_id, session_id, read_at) VALUES(?, ?, ?) ON CONFLICT(memory_id, session_id) DO UPDATE SET read_at = excluded.read_at",
       ).run(id, sessionId, now)
     }
     return this.getById(id)
@@ -393,65 +1440,74 @@ export class MemoryStore {
 
   list(query: MemoryQuery = {}): MemoryRecord[] {
     const db = this.connection()
-    const clauses: string[] = []
-    const params: unknown[] = []
-
+    let kinds: MemoryKind[]
     if (query.kind !== undefined) {
-      clauses.push("kind = ?")
-      params.push(query.kind)
-    }
-    if (query.scope !== undefined && query.scope !== null) {
-      clauses.push("scope = ?")
-      params.push(query.scope)
-    }
-    if (query.pinned !== undefined) {
-      clauses.push("pinned = ?")
-      params.push(query.pinned ? 1 : 0)
-    }
-    if (query.tag !== undefined && query.tag.length > 0) {
-      const tag = query.tag.toLowerCase().replace(/^#/, "")
-      clauses.push("EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)")
-      params.push(tag)
-    }
-    if (query.query !== undefined && query.query.trim().length > 0) {
-      const text = `%${query.query.trim().toLowerCase()}%`
-      clauses.push("(lower(content) LIKE ? OR lower(key) LIKE ? OR lower(tags) LIKE ?)")
-      params.push(text, text, text)
+      const normalized = normalizeKind(query.kind)
+      if (!normalized) return []
+      kinds = [normalized]
+    } else {
+      kinds = [...MEMORY_KINDS]
     }
 
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : ""
-    const order =
-      query.query !== undefined && query.query.trim().length > 0
-        ? "ORDER BY pinned DESC, importance DESC, updated_at DESC"
-        : "ORDER BY pinned DESC, importance DESC, updated_at DESC"
     const limit = Math.max(1, Math.min(500, query.limit ?? 50))
     const needle = query.query?.trim().toLowerCase()
     const fetchLimit = needle ? Math.max(limit * 4, 100) : limit
-    const rows = db.prepare(`SELECT * FROM memories ${where} ${order} LIMIT ?`).all(...params, fetchLimit)
-    let records = rows.map(rowToRecord)
+    const records: FullRecord[] = []
 
-    if (needle) {
-      records = records
-        .map((record) => ({ record, score: this.score(record, needle) }))
-        .sort(
-          (a, b) =>
-            b.score - a.score ||
-            Number(b.record.pinned) - Number(a.record.pinned) ||
-            b.record.importance - a.record.importance ||
-            b.record.updated_at - a.record.updated_at,
-        )
-        .map((item) => item.record)
-        .slice(0, limit)
+    for (const kind of kinds) {
+      const clauses: string[] = []
+      const params: unknown[] = []
+      if (query.scope !== undefined && query.scope !== null) {
+        clauses.push("scope = ?")
+        params.push(query.scope)
+      }
+      if (query.pinned !== undefined) {
+        clauses.push("pinned = ?")
+        params.push(query.pinned ? 1 : 0)
+      }
+      if (query.tag !== undefined && query.tag.length > 0) {
+        const tag = query.tag.toLowerCase().replace(/^#/, "")
+        clauses.push("EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)")
+        params.push(tag)
+      }
+      const where = clauses.length > 0 ? clauses.join(" AND ") : undefined
+      records.push(...this.readRows(db, kind, where, params, fetchLimit))
     }
-    return records
+
+    let filtered = records
+    if (needle) {
+      filtered = records.filter((record) =>
+        `${record.content}\n${record.key ?? ""}\n${record.title ?? ""}\n${record.description ?? ""}\n${record.tags.join(",")}`
+          .toLowerCase()
+          .includes(needle),
+      )
+      filtered.sort(
+        (a, b) =>
+          this.score(this.toFacade(b), needle) - this.score(this.toFacade(a), needle) ||
+          Number(b.pinned) - Number(a.pinned) ||
+          b.importance - a.importance ||
+          b.updated_at - a.updated_at,
+      )
+    } else {
+      filtered.sort(
+        (a, b) =>
+          Number(b.pinned) - Number(a.pinned) ||
+          b.importance - a.importance ||
+          b.updated_at - a.updated_at,
+      )
+    }
+
+    return filtered.slice(0, limit).map((record) => this.toFacade({ ...record }))
   }
 
   private score(record: MemoryRecord, needle: string): number {
     let score = record.pinned ? 100 : record.importance * 10
     const lowerContent = record.content.toLowerCase()
+    const lowerTitle = `${record.title ?? ""} ${record.description ?? ""}`.toLowerCase()
     if (record.key?.toLowerCase() === needle) score += 80
     else if (record.key?.toLowerCase().includes(needle)) score += 30
     if (record.tags.includes(needle)) score += 25
+    if (lowerTitle.includes(needle)) score += 10
     score += countOccurrences(lowerContent, needle) * 4
     return score
   }
@@ -459,44 +1515,81 @@ export class MemoryStore {
   readSessionMemories(sessionId: string, limit = 20): MemoryRecord[] {
     const db = this.connection()
     const rows = db
-      .prepare("SELECT * FROM memory_reads WHERE session_id = ? ORDER BY read_at DESC LIMIT ?")
+      .prepare("SELECT memory_id FROM memory_reads WHERE session_id = ? ORDER BY read_at DESC LIMIT ?")
       .all(sessionId, limit)
-    const ids = rows.map((row) => Number(row.memory_id)).filter((id) => Number.isFinite(id))
-    if (ids.length === 0) return []
-    const placeholders = ids.map(() => "?").join(",")
-    const records = db
-      .prepare(`SELECT * FROM memories WHERE id IN (${placeholders})`)
-      .all(...ids)
-      .map(rowToRecord)
-    const byId = new Map(records.map((record) => [record.id, record]))
-    return ids.map((id) => byId.get(id)).filter((record): record is MemoryRecord => record !== undefined)
+    const records: MemoryRecord[] = []
+    for (const row of rows) {
+      const id = asNumber(row.memory_id)
+      if (id === undefined) continue
+      const record = this.getById(id)
+      if (record) records.push(record)
+    }
+    return records
   }
 
   pinnedRecords(): MemoryRecord[] {
     return this.list({ pinned: true, limit: 200 })
   }
 
-  stats(): { total: number; pinned: number; kinds: Record<string, number>; scopes: Record<string, number>; bytes: number } {
+  stats(): {
+    total: number
+    pinned: number
+    kinds: Record<string, number>
+    scopes: Record<string, number>
+    bytes: number
+  } {
     const db = this.connection()
-    const total = Number(db.prepare("SELECT COUNT(*) AS n FROM memories").get()?.n ?? 0)
-    const pinned = Number(db.prepare("SELECT COUNT(*) AS n FROM memories WHERE pinned = 1").get()?.n ?? 0)
-    const bytes = Number(db.prepare("SELECT COALESCE(SUM(length(content)), 0) AS n FROM memories").get()?.n ?? 0)
+    let total = 0
+    let pinned = 0
+    let bytes = 0
     const kinds: Record<string, number> = {}
-    for (const row of db.prepare("SELECT kind, COUNT(*) AS n FROM memories GROUP BY kind").all()) {
-      kinds[String(row.kind)] = Number(row.n)
-    }
     const scopes: Record<string, number> = {}
-    for (const row of db.prepare("SELECT scope, COUNT(*) AS n FROM memories GROUP BY scope").all()) {
-      scopes[String(row.scope)] = Number(row.n)
+    for (const kind of MEMORY_KINDS) {
+      const table = TABLE_NAME[kind]
+      const countRow = db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()
+      const count = Number(countRow?.n ?? 0)
+      total += count
+      kinds[kind] = count
+      const pinRow = db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE pinned = 1`).get()
+      pinned += Number(pinRow?.n ?? 0)
+      for (const row of db.prepare(`SELECT scope, COUNT(*) AS n FROM ${table} GROUP BY scope`).all()) {
+        const scope = String(row.scope)
+        scopes[scope] = (scopes[scope] ?? 0) + Number(row.n ?? 0)
+      }
+      if (kind === "task") {
+        const listBytes = db.prepare(
+          "SELECT COALESCE(SUM(length(title) + COALESCE(length(description),0) + COALESCE(length(goal),0)),0) AS n FROM task_lists",
+        ).get()
+        const itemBytes = db.prepare(
+          "SELECT COALESCE(SUM(length(title) + COALESCE(length(notes),0)),0) AS n FROM task_items",
+        ).get()
+        bytes += Number(listBytes?.n ?? 0) + Number(itemBytes?.n ?? 0)
+      } else if (kind === "goal") {
+        const row = db.prepare("SELECT COALESCE(SUM(length(objective)+COALESCE(length(title),0)),0) AS n FROM goals").get()
+        bytes += Number(row?.n ?? 0)
+      } else if (kind === "skill") {
+        const row = db.prepare(
+          "SELECT COALESCE(SUM(length(content)+length(name)+length(description)+COALESCE(length(trigger),0)),0) AS n FROM skills",
+        ).get()
+        bytes += Number(row?.n ?? 0)
+      } else if (kind === "preference") {
+        const row = db.prepare("SELECT COALESCE(SUM(length(content)),0) AS n FROM preferences").get()
+        bytes += Number(row?.n ?? 0)
+      } else if (kind === "key_memory") {
+        const row = db.prepare("SELECT COALESCE(SUM(length(content)+COALESCE(length(title),0)),0) AS n FROM key_memories").get()
+        bytes += Number(row?.n ?? 0)
+      } else {
+        const row = db.prepare(`SELECT COALESCE(SUM(length(content)+COALESCE(length(title),0)),0) AS n FROM ${table}`).get()
+        bytes += Number(row?.n ?? 0)
+      }
     }
     return { total, pinned, kinds, scopes, bytes }
   }
 
   clear(): number {
     const db = this.connection()
-    const count = Number(db.prepare("SELECT COUNT(*) AS n FROM memories").get()?.n ?? 0)
-    db.exec("DELETE FROM memory_reads")
-    db.exec("DELETE FROM memories")
+    const count = Number(db.prepare("SELECT COUNT(*) AS n FROM memory_index").get()?.n ?? 0)
+    db.exec("DELETE FROM memory_index")
     return count
   }
 }
