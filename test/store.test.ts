@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { DatabaseSync } from "node:sqlite"
 import test from "node:test"
 import { buildMemoryInjection, formatRecords } from "../src/format.ts"
 import { MemoryStore } from "../src/store.ts"
@@ -340,6 +341,139 @@ test("memory store caches prepared statements per connection and clears them on 
     assert.match(reopened.getById(task.id)?.content ?? "", /\[ \] First/)
     reopened.close()
     assert.equal(cachedSize(reopened), 0)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("two MemoryStore instances sharing one file interleave writes without SQLITE_BUSY", async () => {
+  const fs = await import("node:fs/promises")
+  const os = await import("node:os")
+  const path = await import("node:path")
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stayalive-concurrent-"))
+  const file = path.join(dir, "memory.db")
+  try {
+    const first = new MemoryStore(file)
+    const second = new MemoryStore(file)
+    const created = first.upsert({
+      key: "concurrent/shared",
+      kind: "key_memory",
+      content: "initial value",
+      scope: "global",
+      importance: 3,
+    })
+    assert.equal(created.content, "initial value")
+
+    for (let i = 0; i < 5; i++) {
+      const a = first.upsert({
+        key: `concurrent/a-${i}`,
+        kind: "important_info",
+        content: `first instance record ${i}`,
+        scope: "global",
+      })
+      const b = second.upsert({
+        key: `concurrent/b-${i}`,
+        kind: "important_info",
+        content: `second instance record ${i}`,
+        scope: "global",
+      })
+      assert.equal(first.getById(b.id)?.content, `second instance record ${i}`)
+      assert.equal(second.getById(a.id)?.content, `first instance record ${i}`)
+      const updated = second.update(a.id, { content: `first instance record ${i} edited` })
+      assert.equal(updated?.content, `first instance record ${i} edited`)
+      assert.equal(first.getById(a.id)?.content, `first instance record ${i} edited`)
+      first.update(b.id, { importance: 5 })
+      assert.equal(second.getById(b.id)?.importance, 5)
+      assert.equal(first.list({ scope: "global", limit: 100 }).length, second.list({ scope: "global", limit: 100 }).length)
+      assert.deepEqual(first.stats(), second.stats())
+    }
+
+    const expectedTotal = first.stats().total
+    assert.equal(expectedTotal, 11)
+    const editedShared = second.update(created.id, { content: "updated by second" })
+    assert.equal(editedShared?.content, "updated by second")
+    assert.equal(first.getById(created.id)?.content, "updated by second")
+
+    first.close()
+    second.close()
+
+    const raw = new DatabaseSync(file)
+    assert.equal(raw.prepare("SELECT COUNT(*) AS n FROM memory_index").get()?.n, expectedTotal)
+    assert.equal(raw.prepare("SELECT content FROM key_memories WHERE key = ?").get("concurrent/shared")?.content, "updated by second")
+    assert.equal(raw.prepare("SELECT content FROM important_info WHERE key = ?").get("concurrent/a-0")?.content, "first instance record 0 edited")
+    assert.equal(raw.prepare("SELECT importance FROM important_info WHERE key = ?").get("concurrent/b-0")?.importance, 5)
+    raw.close()
+
+    const third = new MemoryStore(file)
+    assert.equal(third.stats().total, expectedTotal)
+    assert.equal(third.getById(created.id)?.content, "updated by second")
+    assert.equal(third.getByKey("concurrent/a-0")?.content, "first instance record 0 edited")
+    assert.equal(third.getByKey("concurrent/b-0")?.importance, 5)
+    third.close()
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("MemoryStore close is idempotent and auto-reconnects on reuse", async () => {
+  const fs = await import("node:fs/promises")
+  const os = await import("node:os")
+  const path = await import("node:path")
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stayalive-reconnect-"))
+  const file = path.join(dir, "memory.db")
+  try {
+    const store = new MemoryStore(file)
+    store.upsert({ key: "reconnect/one", kind: "key_memory", content: "first", scope: "global" })
+    store.close()
+    store.close()
+    store.close()
+
+    assert.equal(store.list({ scope: "global" }).length, 1)
+    assert.equal(store.stats().total, 1)
+    store.close()
+    store.close()
+
+    const added = store.upsert({ key: "reconnect/two", kind: "key_memory", content: "second", scope: "global" })
+    assert.equal(added.content, "second")
+    assert.equal(store.list({ scope: "global" }).length, 2)
+    assert.equal(store.stats().total, 2)
+    store.close()
+
+    const reopened = new MemoryStore(file)
+    assert.equal(reopened.stats().total, 2)
+    reopened.close()
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("constructing MemoryStore repeatedly against the same file keeps schema idempotent", async () => {
+  const fs = await import("node:fs/promises")
+  const os = await import("node:os")
+  const path = await import("node:path")
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stayalive-idempotent-"))
+  const file = path.join(dir, "memory.db")
+  try {
+    const seed = new MemoryStore(file)
+    seed.upsert({ key: "idempotent/one", kind: "requirement", content: "keep schema stable", scope: "global" })
+    seed.close()
+
+    for (let i = 0; i < 3; i++) {
+      const store = new MemoryStore(file)
+      store.stats()
+      store.close()
+    }
+
+    const store = new MemoryStore(file)
+    assert.equal(store.stats().total, 1)
+    assert.equal(store.getByKey("idempotent/one")?.content, "keep schema stable")
+    store.close()
+
+    const raw = new DatabaseSync(file)
+    const versions = raw.prepare("SELECT value FROM meta WHERE key = 'schema_version'").all()
+    assert.equal(versions.length, 1)
+    assert.equal(String(versions[0].value), "2")
+    raw.close()
   } finally {
     await fs.rm(dir, { recursive: true, force: true })
   }

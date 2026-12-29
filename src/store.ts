@@ -652,19 +652,30 @@ export class MemoryStore {
     if (!isMemory) mkdirSync(path.dirname(this.path), { recursive: true })
     const db = new sqlite.DatabaseSync(this.path)
     try {
-      db.exec("PRAGMA foreign_keys = ON")
       db.exec("PRAGMA busy_timeout = 5000")
+      db.exec("PRAGMA foreign_keys = ON")
       if (!isMemory) db.exec("PRAGMA journal_mode = WAL")
-      db.exec(CREATE_META)
-      db.exec(CREATE_CORE_SCHEMA)
-      this.migrateLegacy(db)
-      db.exec(CREATE_READS_SCHEMA)
-      const current = db.prepare("SELECT value FROM meta WHERE key = ?").get("schema_version")
-      const version = current ? Number(String(current.value ?? "0")) : 0
-      if (!current || version < SCHEMA_VERSION) {
-        db.prepare(
-          "INSERT INTO meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        ).run(String(SCHEMA_VERSION))
+      db.exec("BEGIN IMMEDIATE")
+      try {
+        db.exec(CREATE_META)
+        db.exec(CREATE_CORE_SCHEMA)
+        this.migrateLegacy(db)
+        db.exec(CREATE_READS_SCHEMA)
+        const current = db.prepare("SELECT value FROM meta WHERE key = ?").get("schema_version")
+        const version = current ? Number(String(current.value ?? "0")) : 0
+        if (!current || version < SCHEMA_VERSION) {
+          db.prepare(
+            "INSERT INTO meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+          ).run(String(SCHEMA_VERSION))
+        }
+        db.exec("COMMIT")
+      } catch (error) {
+        try {
+          db.exec("ROLLBACK")
+        } catch {
+          // ignore rollback failures during failed initialization
+        }
+        throw error
       }
     } catch (error) {
       try {
@@ -761,13 +772,8 @@ export class MemoryStore {
     }
     // Statements are cached per connection; migrations rewrite tables so drop any cached ones first.
     this.statements.clear()
-    db.exec("BEGIN IMMEDIATE")
     try {
       migrate()
-      db.exec("COMMIT")
-    } catch (error) {
-      db.exec("ROLLBACK")
-      throw error
     } finally {
       this.statements.clear()
     }
