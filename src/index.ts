@@ -56,7 +56,7 @@ interface TaskLoopState {
   lastHash: string
 }
 
-interface Config {
+export interface Config {
   readonly dbPath?: string
   readonly inject: boolean
   readonly maxInjectChars: number
@@ -73,11 +73,11 @@ interface Config {
   readonly maxCuratedUpdates: number
 }
 
-function readConfig(options: Readonly<Record<string, unknown>>): Config {
+export function readConfig(options: Readonly<Record<string, unknown>>): Config {
   const num = (name: string, fallback: number, min: number, max: number): number => {
     const raw = options[name]
     const value =
-      typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() !== "" ? Number(raw) : NaN
+      typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() !== "" ? Number(raw.trim()) : NaN
     if (!Number.isFinite(value)) return fallback
     return Math.max(min, Math.min(max, Math.round(value)))
   }
