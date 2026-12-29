@@ -245,44 +245,30 @@ export function buildAuditPrompt(input: AuditPromptInput): string {
   return sections.join("\n\n")
 }
 
-function extractJsonObject(text: string): string | undefined {
-  const cleaned = text.replace(/^\uFEFF/, "").trim()
-  const fenceMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(cleaned)
-  const candidateTexts = fenceMatch ? [fenceMatch[1], cleaned] : [cleaned]
-  for (const source of candidateTexts) {
-    const start = source.indexOf("{")
-    if (start === -1) continue
-    let depth = 0
-    let inString = false
-    let escape = false
-    for (let index = start; index < source.length; index++) {
-      const char = source[index]
-      if (inString) {
-        if (escape) escape = false
-        else if (char === "\\") escape = true
-        else if (char === '"') inString = false
-        continue
-      }
-      if (char === '"') {
-        inString = true
-        continue
-      }
-      if (char === "{") depth += 1
-      else if (char === "}") {
-        depth -= 1
-        if (depth === 0) {
-          const slice = source.slice(start, index + 1)
-          try {
-            JSON.parse(slice)
-            return slice
-          } catch {
-            break
-          }
-        }
-      }
+function findJsonObjectCandidates(source: string): string[] {
+  const candidates: string[] = []
+  const stack: number[] = []
+  let inString = false
+  let escape = false
+  for (let index = 0; index < source.length; index++) {
+    const char = source[index]
+    if (inString) {
+      if (escape) escape = false
+      else if (char === "\\") escape = true
+      else if (char === '"') inString = false
+      continue
+    }
+    if (char === '"') {
+      inString = true
+      continue
+    }
+    if (char === "{") stack.push(index)
+    else if (char === "}" && stack.length > 0) {
+      const start = stack.pop() as number
+      candidates.push(source.slice(start, index + 1))
     }
   }
-  return undefined
+  return candidates
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -396,16 +382,7 @@ function normalizeGoal(raw: Record<string, unknown>): AuditGoalUpdate {
   }
 }
 
-export function parseAuditDecision(text: string): AuditDecision | undefined {
-  const jsonText = extractJsonObject(text)
-  if (!jsonText) return undefined
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(jsonText)
-  } catch {
-    return undefined
-  }
-  if (!isRecord(parsed)) return undefined
+function toAuditDecision(parsed: Record<string, unknown>): AuditDecision {
   const verdictRaw = isRecord(parsed.verdict) ? parsed.verdict : undefined
   return {
     verdict: verdictRaw
@@ -428,6 +405,37 @@ export function parseAuditDecision(text: string): AuditDecision | undefined {
       .filter(isRecord)
       .map(normalizeGoal),
   }
+}
+
+function isAuditDecisionRecord(value: Record<string, unknown>): boolean {
+  return (
+    value.verdict !== undefined ||
+    value.memories !== undefined ||
+    value.task_lists !== undefined ||
+    value.task_updates !== undefined ||
+    value.goals !== undefined
+  )
+}
+
+export function parseAuditDecision(text: string): AuditDecision | undefined {
+  const cleaned = text.replace(/^\uFEFF/, "").trim()
+  const fenceMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(cleaned)
+  const candidateTexts = fenceMatch ? [fenceMatch[1], cleaned] : [cleaned]
+  let fallback: Record<string, unknown> | undefined
+  for (const source of candidateTexts) {
+    for (const candidate of findJsonObjectCandidates(source)) {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(candidate)
+      } catch {
+        continue
+      }
+      if (!isRecord(parsed)) continue
+      fallback ??= parsed
+      if (isAuditDecisionRecord(parsed)) return toAuditDecision(parsed)
+    }
+  }
+  return fallback ? toAuditDecision(fallback) : undefined
 }
 
 export function auditVerdictStatus(value: unknown): "done" | "continue" | "blocked" | undefined {
