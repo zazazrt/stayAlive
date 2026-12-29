@@ -128,6 +128,53 @@ test("memory store list finds matches beyond the prefetch window", () => {
   store.close()
 })
 
+test("memory store normalizes tags and filters tags with trimmed/cased/hashed input", () => {
+  const store = new MemoryStore(":memory:")
+  const deploy = store.upsert({
+    kind: "requirement",
+    content: "Deploy with the release pipeline",
+    tags: [" #Deploy ", "#DEPLOY", "deploy ", "#", "   ", "", "Ops, Deploy"],
+    scope: "global",
+  })
+  assert.deepEqual(deploy.tags, ["deploy", "ops"])
+
+  const other = store.upsert({
+    kind: "requirement",
+    content: "Other rule",
+    tags: ["style"],
+    scope: "global",
+  })
+
+  assert.deepEqual(
+    store.list({ tag: " #Deploy " }).map((r) => r.id),
+    [deploy.id],
+  )
+  assert.deepEqual(
+    store.list({ tag: "deploy" }).map((r) => r.id),
+    [deploy.id],
+  )
+  assert.deepEqual(
+    store.list({ tag: "DEPLOY" }).map((r) => r.id),
+    [deploy.id],
+  )
+  assert.deepEqual(
+    store.list({ tag: "#deploy" }).map((r) => r.id),
+    [deploy.id],
+  )
+
+  const allIds = [deploy.id, other.id].sort((a, b) => a - b)
+  for (const blank of ["", "   ", "#", " # ", "#   "]) {
+    assert.deepEqual(
+      store.list({ tag: blank }).map((r) => r.id).sort((a, b) => a - b),
+      allIds,
+      `tag ${JSON.stringify(blank)} should not filter out results`,
+    )
+  }
+
+  assert.deepEqual(store.list({ tag: "missing" }), [])
+  store.close()
+})
+
 test("memory store list finds task checklists by item text", () => {
   const store = new MemoryStore(":memory:")
   const task = store.upsert({

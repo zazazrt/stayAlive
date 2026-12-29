@@ -312,12 +312,16 @@ function parseTags(raw: unknown): string[] {
   }
 }
 
+function normalizeTagValue(raw: string): string {
+  return raw.trim().toLowerCase().replace(/^#/, "")
+}
+
 function normalizeTags(tags: readonly string[] | undefined): string[] {
   if (!tags) return []
   const seen = new Set<string>()
   for (const raw of tags) {
     for (const part of raw.split(",")) {
-      const tag = part.trim().toLowerCase().replace(/^#/, "")
+      const tag = normalizeTagValue(part)
       if (tag && !seen.has(tag)) seen.add(tag)
     }
   }
@@ -1622,10 +1626,12 @@ export class MemoryStore {
         clauses.push("pinned = ?")
         params.push(query.pinned ? 1 : 0)
       }
-      if (query.tag !== undefined && query.tag.length > 0) {
-        const tag = query.tag.toLowerCase().replace(/^#/, "")
-        clauses.push("EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)")
-        params.push(tag)
+      if (query.tag !== undefined) {
+        const tag = normalizeTagValue(query.tag)
+        if (tag.length > 0) {
+          clauses.push("EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)")
+          params.push(tag)
+        }
       }
       if (needle) {
         const pattern = `%${escapeLikePattern(needle)}%`
