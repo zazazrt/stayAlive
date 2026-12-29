@@ -8,7 +8,7 @@ Long-term memory for [OpenCode](https://opencode.ai) agents backed by SQLite. On
 - **Autonomous memory curation** — after each user turn, when the session goes idle stayAlive calls OpenCode's session generate API (`ctx.session.generate`, which uses the session's currently configured model and conversation context) to extract/update requirements, preferences, important info, key memories, skills, goals and task lists without the user typing commands.
 - **API-driven task/goal audit** — before letting OpenCode stop with unfinished task lists or active goals, stayAlive asks the same configured model to audit the conversation for concrete evidence, applies returned task/goal status updates automatically, and only stops when the audit proves completion or reports blocked.
 - **Continuous work until done** — when the audit says `continue`, stayAlive sends an instruction through OpenCode's synthetic input (`ctx.session.synthetic`) so OpenCode keeps running on its currently configured model/agent; stall and continuation limits prevent infinite loops.
-- **Dynamic context injection & lookup** — pinned memories plus keyword-relevant memories are injected into every primary request (`context` hook) and first execution step (`experimental.step`); scopes include `global`, project and current session.
+- **Dynamic context injection & lookup** — pinned memories plus keyword-relevant memories are injected into every primary request through system-prompt replacement (`context` hook), never persisted as stale synthetic history; scopes include `global`, project and current session.
 - **Agent tools** — `memory_save`, `memory_list`, `memory_read`, `memory_update`, `memory_delete`, `memory_stats`, `task_list`, `task_set`, `task_add`, `task_update`.
 - **Skills from memory** — records stored in the `skills` table (`kind: "skill"`) are registered dynamically as OpenCode skills (`stayalive-memory-*`) and reloaded when memory changes.
 - **Scoped memories** — writes default to `project:<location directory>` for general memories and `session:<sessionID>` for task lists; reads default to project scopes plus `global` and current session.
@@ -71,9 +71,9 @@ The block contains:
 
 The injected header also instructs the model to update memories proactively without asking the user.
 
-If the block is already present in the system prompt it is replaced in place rather than duplicated. On the first step of each execution (`experimental.step`) the plugin also injects the block as a synthetic message so the model sees current memories even when the system prompt is built elsewhere.
+If the block is already present in the system prompt it is replaced in place rather than duplicated. stayAlive intentionally injects only into the primary request system prompt (`context` hook) so memory blocks are always fresh and never accumulate as stale synthetic messages in conversation history.
 
-Memories are never injected for title generation, compaction or other auxiliary requests — only the primary `context` hook.
+Memories are never injected for title generation, compaction, `generate` audits or other auxiliary requests — only the primary `context` hook.
 
 ## Tools
 
@@ -86,7 +86,7 @@ Memories are never injected for title generation, compaction or other auxiliary 
 | `memory_delete` | Delete a memory by `id` or `key`. |
 | `memory_stats` | Show database path, totals, pinned count, counts by kind/scope, bytes. |
 | `task_list` | Show structured checklist items from task memories across global/project/session scopes (`#memoryId:index [status] text`), optionally hide completed items. |
-| `task_set` | Create or replace a task checklist memory with ordered items and statuses (`pending`, `in_progress`, `completed`, `cancelled`). Target via `memory_id` or `key`; new lists default to scope `session:<sessionID>`. |
+| `task_set` | Create or replace a task checklist memory with ordered items and statuses (`pending`, `in_progress`, `completed`, `cancelled`), plus optional `title`, `goal`, `description`. Target via `memory_id` or `key`; new lists default to scope `session:<sessionID>`. |
 | `task_add` | Append task items to an existing checklist memory or create one when no `memory_id`/`key` exists. |
 | `task_update` | Update one item's status or text by `memory_id` and zero-based `index`. |
 
@@ -121,7 +121,7 @@ Saving a memory with `kind: "skill"` exposes it as an OpenCode skill whose conte
 Once enabled the plugin works without any user command:
 
 1. **User prompt hook** (`prompt`) resets per-turn loop state and marks the session for autonomous curation. No slash command or manual tool call is needed.
-2. **Context injection** (`context`, `experimental.step`) automatically injects pinned memories and keyword-relevant memories from `global`, project and current session scopes into the conversation.
+2. **Context injection** (`context`) automatically injects pinned memories and keyword-relevant memories from `global`, project and current session scopes into the primary request system prompt.
 3. **Idle hook** (`experimental.idle`) runs after OpenCode finishes a successful turn with nothing pending and no background work (`shell`, `subagent`, `codemode`, `image`, `video`) for the session:
    - If the user prompt marked the session dirty (`curate: true`) or active unfinished tasks/goals exist (`audit: true`), stayAlive calls `ctx.session.generate({ sessionID, prompt })`. This is OpenCode's own session API: it uses the session's **currently configured model, agent and conversation history**, does not mutate history, and stayAlive never overrides the model.
    - The prompt contains the auditor contract, current project/session scopes, active goals, all non-stopped task lists with items/statuses, and existing memories with keys so updates reuse keys instead of duplicating.
@@ -148,6 +148,8 @@ Task checklist format stored in `task_items` (rendered into facade content):
 
 Statuses: `[ ]`/bullet lines `pending`, `[/]` or `[~]` `in_progress`, `[x]` `completed`, `[-]` `cancelled`. Use `task_set`, `task_add`, `task_update`, or `memory_update` edits; audit updates operate on the same rows.
 
+`task_lists.status` and `completed_at` are reconciled automatically when checklist rows change: all completed items mark the list `completed`, all cancelled items mark it `cancelled`, and reopening any pending/in-progress item returns a completed list to `active` with `completed_at` cleared. Goals likewise clear `completed_at` when reopened.
+
 ## Slash command
 
 `/memory` sends a prompt containing memory totals and the injected memory block so you can inspect and curate what stayAlive remembers without leaving the TUI.
@@ -157,7 +159,7 @@ Statuses: `[ ]`/bullet lines `pending`, `[/]` or `[~]` `in_progress`, `[x]` `com
 | Option | Default | Description |
 | --- | --- | --- |
 | `dbPath` (alias `database`) | `$XDG_DATA_HOME/opencode/stayalive/memory.db` | SQLite file path, or `:memory:` for volatile storage. |
-| `inject` | `true` | Append memories to session context and `experimental.step` messages. Set `false` to expose tools only. |
+| `inject` | `true` | Append memories/key guidance to the primary request system prompt (`context` hook). Set `false` to expose tools only. |
 | `skills` | `true` | Register `kind: "skill"` memories as OpenCode skills and reload on changes. |
 | `maxInjectChars` | `6000` | Total character budget (500–40000) for the injected block. |
 | `maxInjectPerMemory` | `1200` | Per-memory clipping length in the injected block (100–10000). |
@@ -165,7 +167,7 @@ Statuses: `[ ]`/bullet lines `pending`, `[/]` or `[~]` `in_progress`, `[x]` `com
 | `autoRelevantLimit` | `8` | Max keyword-relevant memories injected per request (0–50; `0` disables relevance injection and only injects pinned). |
 | `curate` (alias `autoCurate`) | `true` | Run autonomous memory curation via `ctx.session.generate` after user turns when the session goes idle. |
 | `audit` | `true` | Use the generated-model API to audit unfinished tasks/goals for evidence before allowing continuation. |
-| `curateTimeoutMs` | `120000` | Timeout in ms for one audit generation call (5000–600000). |
+| `curateTimeoutMs` | `120000` | Timeout in ms for one audit generation call (50–600000); timed-out requests are aborted with AbortSignal. |
 | `maxCuratedUpdates` | `30` | Maximum memory/goal/task updates applied from one audit response (1–100). |
 
 Environment variables:
@@ -227,7 +229,8 @@ src/
 ├── format.ts    context injection block builder and record formatting
 └── schemas.ts   JSON Schemas for every tool's input
 test/
-├── store.test.ts          SQLite lifecycle, search, injection budget, file persistence
+├── store.test.ts          SQLite lifecycle, search, status reconciliation, file persistence
 ├── human-schema.test.ts   human table structure and legacy v1 migration
-└── plugin.test.ts         hooks, injection, skills, task loop, audit/curation behavior
+├── curate.test.ts         audit update routing/strict kinds/fallback keys/task matching
+└── plugin.test.ts         hooks, injection, skills, task loop, audit/timeout behavior
 ```

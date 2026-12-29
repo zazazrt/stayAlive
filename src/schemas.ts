@@ -57,7 +57,7 @@ export const MemorySaveInput: JsonSchema = {
     scope: {
       type: "string",
       description:
-        "Where the memory applies: 'global' (all projects), 'project:<name>' or a directory path. Defaults to 'global'; use 'project:<name>' for project-specific knowledge.",
+        "Where the memory applies: 'global' (all projects), 'project' or 'project:<name>' (current project), or 'session' or 'session:<sessionID>' (current session only). General memories default to the current project scope; use 'global' for cross-project knowledge.",
     },
     importance: {
       type: "integer",
@@ -199,6 +199,18 @@ export const TaskSetInput: JsonSchema = {
       items: taskItemSchema,
       description: "Complete ordered task list for this memory; replaces existing items.",
     },
+    title: {
+      anyOf: [{ type: "string" }, { type: "null" }],
+      description: "Human title of the task list stored in task_lists.title.",
+    },
+    goal: {
+      anyOf: [{ type: "string" }, { type: "null" }],
+      description: "Goal/objective this task checklist serves.",
+    },
+    description: {
+      anyOf: [{ type: "string" }, { type: "null" }],
+      description: "Optional longer description of the task list.",
+    },
     memory_id: {
       type: "integer",
       minimum: 1,
@@ -231,6 +243,18 @@ export const TaskAddInput: JsonSchema = {
       type: "array",
       items: taskItemSchema,
       description: "Items to append to an existing task list.",
+    },
+    title: {
+      anyOf: [{ type: "string" }, { type: "null" }],
+      description: "Human title of the task list when creating/updating.",
+    },
+    goal: {
+      anyOf: [{ type: "string" }, { type: "null" }],
+      description: "Goal/objective this task checklist serves when creating/updating.",
+    },
+    description: {
+      anyOf: [{ type: "string" }, { type: "null" }],
+      description: "Optional longer description when creating/updating.",
     },
     memory_id: { type: "integer", minimum: 1, description: "Task memory id to append to." },
     key: {

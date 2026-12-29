@@ -110,7 +110,7 @@ function readConfig(options: Readonly<Record<string, unknown>>): Config {
     maxTaskStalls: num("maxTaskStalls", 3, 1, 20),
     curate: options.curate !== undefined ? bool("curate", true) : bool("autoCurate", true),
     audit: bool("audit", true),
-    curateTimeoutMs: num("curateTimeoutMs", 120000, 5000, 600000),
+    curateTimeoutMs: num("curateTimeoutMs", 120000, 50, 600000),
     maxCuratedUpdates: num("maxCuratedUpdates", 30, 1, 100),
   }
 }
@@ -164,6 +164,15 @@ const MEMORY_EXTRA_FIELDS = [
   "trigger",
   "source",
 ] as const
+
+function taskMetaFrom(input: Record<string, unknown>): Partial<StoreMemoryInput> {
+  const meta: Record<string, unknown> = {}
+  for (const field of ["title", "goal", "description"]) {
+    if (!(field in input)) continue
+    meta[field] = typeof input[field] === "string" ? input[field] : null
+  }
+  return meta as Partial<StoreMemoryInput>
+}
 
 function memoryExtrasFrom(input: Record<string, unknown>): Partial<StoreMemoryInput> {
   const extras: Record<string, unknown> = {}
@@ -305,11 +314,6 @@ function appendSystemBlock(system: unknown, block: string): void {
   system.push({ text: block })
 }
 
-function hashText(text: string): string {
-  let value = 5381
-  for (let index = 0; index < text.length; index++) value = ((value << 5) + value + text.charCodeAt(index)) >>> 0
-  return value.toString(36)
-}
 
 const STOPWORDS = new Set([
   "the", "and", "for", "with", "that", "this", "from", "have", "into", "when", "where", "which", "what",
@@ -373,6 +377,18 @@ export default Plugin.define({
       if (sessionID) scopes.push(`session:${sessionID}`)
       return scopes
     }
+    const pinnedForSession = (sessionID?: string): MemoryRecord[] => {
+      const records: MemoryRecord[] = []
+      const seen = new Set<number>()
+      for (const scope of readScopesForSession(sessionID)) {
+        for (const record of store.list({ pinned: true, scope, limit: 200 })) {
+          if (seen.has(record.id)) continue
+          seen.add(record.id)
+          records.push(record)
+        }
+      }
+      return records.sort((a, b) => sortScore(b) - sortScore(a))
+    }
     const scopeForWrite = (requested?: string, sessionID?: string): string => {
       if (!requested || requested.trim() === "") return projectScope
       const value = requested.trim()
@@ -424,7 +440,7 @@ export default Plugin.define({
       editor.add({
         name: "memory_list",
         description:
-          `Search and list long-term memories from stayAlive's SQLite store. Without a scope filter it covers ${readScopes.join(", ")}, ` +
+          `Search and list long-term memories from stayAlive's SQLite store. Without a scope filter it covers ${readScopes.join(", ")}, plus session:<sessionID>, ` +
           `ordered by pinned, importance, then recency. Filter with query text (content/key/tag substring), kind, tag, scope or pinned. ` +
           `Results include full content unless include_content=false.`,
         input: MemoryListInput,
@@ -462,7 +478,7 @@ export default Plugin.define({
         name: "memory_read",
         description:
           `Read one long-term memory by id or key from stayAlive's SQLite store; reading marks it accessed for this session. ` +
-          `When no id/key is given, returns memories matching query across ${readScopes.join(", ")}.`,
+          `When no id/key is given, returns memories matching query across ${readScopes.join(", ")}, plus session:<sessionID>.`,
         input: MemoryReadInput,
         execute: async (rawInput, context): Promise<Tool.Result> => {
           const input = (rawInput ?? {}) as Record<string, unknown>
@@ -653,6 +669,7 @@ export default Plugin.define({
           const scope = explicitScope
             ? scopeForWrite(explicitScope, sessionId)
             : sessionScopeFor(sessionId)
+          const meta = taskMetaFrom(input)
           let record: MemoryRecord | undefined
           if (memoryId !== undefined) {
             const existing = store.getById(Math.round(memoryId))
@@ -660,6 +677,7 @@ export default Plugin.define({
             record = store.update(existing.id, {
               kind: "task",
               content,
+              ...meta,
               ...(explicitScope ? { scope } : {}),
               ...("importance" in input ? { importance: asNumber(input.importance) } : {}),
               ...("pinned" in input ? { pinned: asBool(input.pinned) } : {}),
@@ -670,6 +688,7 @@ export default Plugin.define({
               record = store.update(existing.id, {
                 kind: "task",
                 content,
+                ...meta,
                 ...(explicitScope ? { scope } : {}),
                 ...("importance" in input ? { importance: asNumber(input.importance) } : {}),
                 ...("pinned" in input ? { pinned: asBool(input.pinned) } : {}),
@@ -683,6 +702,7 @@ export default Plugin.define({
                 session_id: sessionId,
                 importance: asNumber(input.importance),
                 pinned: asBool(input.pinned),
+                ...meta,
               })
             }
           } else {
@@ -694,11 +714,15 @@ export default Plugin.define({
               session_id: sessionId,
               importance: asNumber(input.importance),
               pinned: asBool(input.pinned),
+              ...meta,
             })
           }
           if (!record) throw new Error("failed to save task list")
           return {
-            content: `Saved task list memory #${record.id}${record.key ? ` key=${record.key}` : ""} scope=${record.scope}\n${record.content}`,
+            content:
+              `Saved task list memory #${record.id}${record.key ? ` key=${record.key}` : ""}` +
+              `${record.title ? ` title="${record.title}"` : ""}${record.goal ? ` goal="${record.goal}"` : ""}` +
+              `${record.status ? ` status=${record.status}` : ""} scope=${record.scope}\n${record.content}`,
             metadata: { id: record.id, items: drafts.length },
           }
         },
@@ -718,6 +742,7 @@ export default Plugin.define({
           const sessionId = String(context.sessionID)
           const explicitScope = asString(input.scope)
           const scope = explicitScope ? scopeForWrite(explicitScope, sessionId) : sessionScopeFor(sessionId)
+          const meta = taskMetaFrom(input)
           let existing: MemoryRecord | undefined
           if (memoryId !== undefined) {
             existing = store.getById(Math.round(memoryId))
@@ -731,6 +756,7 @@ export default Plugin.define({
             record = store.update(existing.id, {
               kind: "task",
               content: merged,
+              ...meta,
               ...("importance" in input ? { importance: asNumber(input.importance) } : {}),
               ...("pinned" in input ? { pinned: asBool(input.pinned) } : {}),
             })
@@ -743,11 +769,14 @@ export default Plugin.define({
               session_id: sessionId,
               importance: asNumber(input.importance),
               pinned: asBool(input.pinned),
+              ...meta,
             })
           }
           if (!record) throw new Error("failed to save task")
           return {
-            content: `Task list memory #${record.id}${record.key ? ` key=${record.key}` : ""}\n${record.content}`,
+            content:
+              `Task list memory #${record.id}${record.key ? ` key=${record.key}` : ""}` +
+              `${record.title ? ` title="${record.title}"` : ""}${record.goal ? ` goal="${record.goal}"` : ""} scope=${record.scope}\n${record.content}`,
             metadata: { id: record.id },
           }
         },
@@ -807,10 +836,17 @@ export default Plugin.define({
         for (const existing of editor.list()) {
           if (existing.id.startsWith("stayalive-memory-")) editor.remove(existing.id)
         }
+        const usedIds = new Set<string>()
         for (const record of skillRecords()) {
-          const id = skillIdFor(record)
           const content = record.content.trim()
           if (!content) continue
+          let id = skillIdFor(record)
+          if (usedIds.has(id)) {
+            const suffix = `-${record.id}`
+            id = `${id.slice(0, Math.max(1, 80 - suffix.length))}${suffix}`
+          }
+          while (usedIds.has(id)) id = `${id}-${record.id}`
+          usedIds.add(id)
           editor.add({
             id,
             name: id,
@@ -830,7 +866,7 @@ export default Plugin.define({
         description:
           "Show stayAlive long-term memory for this project: pinned rules, recent memories, and counts.",
         execute: async ({ sessionID }) => {
-          const pinned = store.pinnedRecords()
+          const pinned = pinnedForSession(String(sessionID))
           const recent: MemoryRecord[] = []
           const seen = new Set<number>(pinned.map((record) => record.id))
           for (const scope of readScopesForSession(String(sessionID))) {
@@ -863,9 +899,18 @@ export default Plugin.define({
     })
 
     const activityBySession = new Map<string, boolean>()
+    const markSessionActive = (sessionId: string): void => {
+      activityBySession.delete(sessionId)
+      activityBySession.set(sessionId, true)
+      while (activityBySession.size > 512) {
+        const first = activityBySession.keys().next().value
+        if (first === undefined) break
+        activityBySession.delete(first)
+      }
+    }
     await ctx.tool.hook("execute.after", async (event) => {
       try {
-        activityBySession.set(String(event.sessionID), true)
+        markSessionActive(String(event.sessionID))
       } catch {
         // ignore activity bookkeeping errors
       }
@@ -887,23 +932,11 @@ export default Plugin.define({
       }
     })
 
-    const injectedSignatures = new Map<string, string>()
-    const rememberSignature = (key: string, value: string): boolean => {
-      if (injectedSignatures.get(key) === value) return false
-      injectedSignatures.set(key, value)
-      while (injectedSignatures.size > 128) {
-        const first = injectedSignatures.keys().next().value
-        if (first === undefined) break
-        injectedSignatures.delete(first)
-      }
-      return true
-    }
-
     const gather = (
       needle?: string,
       sessionId?: string,
     ): { pinned: MemoryRecord[]; relevant: MemoryRecord[] } => {
-      const pinned = store.pinnedRecords()
+      const pinned = pinnedForSession(sessionId)
       const text = needle?.trim()
       if (!text || config.autoRelevantLimit === 0) return { pinned, relevant: [] }
       const tokens = tokenizePrompt(text)
@@ -942,28 +975,6 @@ export default Plugin.define({
         appendSystemBlock((event as unknown as { system?: unknown }).system, block)
       } catch (error) {
         console.warn("[stayAlive] context injection failed:", error)
-      }
-    })
-
-    if (config.inject)
-    await ctx.session.hook("experimental.step", (event) => {
-      try {
-        if (!event.first) return
-        const promptText = event.messages.map((message) => message.text).join("\n")
-        const { pinned, relevant } = gather(promptText || undefined, String(event.sessionID))
-        const block = buildMemoryInjection(pinned, relevant, {
-          maxChars: config.maxInjectChars,
-          maxPerMemory: config.maxInjectPerMemory,
-          maxRecords: config.maxInjectRecords,
-        })
-        if (!block) return
-        if (!rememberSignature(`${String(event.sessionID)}:step`, hashText(block))) return
-        event.messages.push({
-          text: block,
-          metadata: { source: PLUGIN_ID },
-        })
-      } catch (error) {
-        console.warn("[stayAlive] step injection failed:", error)
       }
     })
 
@@ -1133,6 +1144,15 @@ export default Plugin.define({
     }
 
     const dirtyAuditSessions = new Set<string>()
+    const markDirtyAudit = (sessionId: string): void => {
+      dirtyAuditSessions.delete(sessionId)
+      dirtyAuditSessions.add(sessionId)
+      while (dirtyAuditSessions.size > 512) {
+        const first = dirtyAuditSessions.values().next().value
+        if (first === undefined) break
+        dirtyAuditSessions.delete(first)
+      }
+    }
 
     const auditGenerationAvailable = (): boolean =>
       typeof (ctx.session as unknown as { generate?: unknown }).generate === "function"
@@ -1152,15 +1172,21 @@ export default Plugin.define({
       })
       const generate = (
         ctx.session as unknown as {
-          generate: (input: { sessionID: string; prompt: string }) => Promise<{ text?: unknown } | undefined>
+          generate: (
+            input: { sessionID: string; prompt: string },
+            options?: { readonly signal?: AbortSignal },
+          ) => Promise<{ text?: unknown } | undefined>
         }
       ).generate.bind(ctx.session)
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : undefined
       let settled = false
       let timerId: ReturnType<typeof setTimeout> | undefined
-      const generation = Promise.resolve(generate({ sessionID: sessionId, prompt }))
+      const generation = Promise.resolve(
+        generate({ sessionID: sessionId, prompt }, controller ? { signal: controller.signal } : undefined),
+      )
         .then((result) => (result && typeof result.text === "string" ? result.text : ""))
         .catch((error) => {
-          console.warn("[stayAlive] audit generate call failed:", error)
+          if (!controller?.signal.aborted) console.warn("[stayAlive] audit generate call failed:", error)
           return undefined
         })
       const timeout = new Promise<undefined>((resolve) => {
@@ -1168,6 +1194,11 @@ export default Plugin.define({
           if (!settled) {
             settled = true
             console.warn(`[stayAlive] audit timed out after ${config.curateTimeoutMs}ms for session ${sessionId}`)
+            try {
+              controller?.abort(new Error("stayAlive audit timed out"))
+            } catch {
+              // ignore abort errors
+            }
             resolve(undefined)
           }
         }, config.curateTimeoutMs)
@@ -1217,18 +1248,24 @@ export default Plugin.define({
         const sessionId = String(event.sessionID)
         activityBySession.delete(sessionId)
         if (config.tasks) await clearLoopState(sessionId)
-        if (config.curate || config.audit) dirtyAuditSessions.add(sessionId)
+        if (config.curate) markDirtyAudit(sessionId)
       })
 
       await ctx.session.hook("experimental.idle", async (event) => {
         try {
           const sessionId = String(event.sessionID)
-          const background = Array.isArray(event.background) ? event.background : []
-          if (background.length > 0) return
           const info = await ctx.session.get({ sessionID: sessionId }).catch(() => undefined)
           const sessionRecord = info as unknown as { parentID?: unknown; fork?: unknown } | undefined
-          if (sessionRecord?.parentID !== undefined && sessionRecord.parentID !== null) return
-          if (sessionRecord?.fork !== undefined && sessionRecord.fork !== null) return
+          if (
+            (sessionRecord?.parentID !== undefined && sessionRecord.parentID !== null) ||
+            (sessionRecord?.fork !== undefined && sessionRecord.fork !== null)
+          ) {
+            activityBySession.delete(sessionId)
+            dirtyAuditSessions.delete(sessionId)
+            return
+          }
+          const background = Array.isArray(event.background) ? event.background : []
+          if (background.length > 0) return
 
           const dirtyPrompt = dirtyAuditSessions.has(sessionId)
           const preBlocks = pendingTaskBlocks(sessionId)
@@ -1242,7 +1279,25 @@ export default Plugin.define({
             dirtyAuditSessions.delete(sessionId)
             const auditBlocks = taskBlocksForSession(sessionId, false)
             decision = await runAuditDecision(sessionId, auditBlocks, preGoals)
-            if (decision) applyDecisionSafely(sessionId, decision)
+            if (dirtyAuditSessions.has(sessionId)) {
+              // A new user prompt arrived while auditing; let its execution drive instead of applying stale results.
+              return
+            }
+            if (decision) {
+              const summary = applyDecisionSafely(sessionId, decision)
+              if (
+                summary &&
+                config.skills &&
+                summary.memoryUpserts + summary.memoryDeletes > 0 &&
+                typeof ctx.skill.reload === "function"
+              ) {
+                try {
+                  await ctx.skill.reload()
+                } catch (error) {
+                  console.warn("[stayAlive] failed to reload skills after audit:", error)
+                }
+              }
+            }
           }
 
           const previous = await readLoopState(sessionId)
@@ -1282,7 +1337,7 @@ export default Plugin.define({
           state.lastHash = hash
 
           if (!config.tasks || config.maxTaskContinuations <= 0) {
-            await writeLoopState(sessionId, state)
+            if (previous) await clearLoopState(sessionId)
             return
           }
           if (state.count >= config.maxTaskContinuations || state.stalls >= config.maxTaskStalls) {

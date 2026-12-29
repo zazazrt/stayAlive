@@ -173,12 +173,7 @@ test("plugin registers tools, command and injects memories into context", async 
   await h.hooks["session:context"](again)
   assert.equal(String(again.system[0].text).split("=== stayAlive memory").length, 2)
 
-  const stepEvent: any = { sessionID: "ses_test", first: true, messages: [] }
-  await h.hooks["session:experimental.step"](stepEvent)
-  assert.equal(stepEvent.messages.length, 1)
-  const repeatStep: any = { sessionID: "ses_test", first: true, messages: [] }
-  await h.hooks["session:experimental.step"](repeatStep)
-  assert.equal(repeatStep.messages.length, 0)
+  assert.equal(h.hooks["session:experimental.step"], undefined, "step hook no longer persists stale synthetic memory blocks")
 
   await h.commands[0].execute({ sessionID: "ses_test" })
   assert.equal(h.prompts.length, 1)
@@ -748,5 +743,83 @@ test("context injection automatically retrieves Chinese memories by bigram keywo
   assert.match(injected, /=== stayAlive memory/)
   assert.match(injected, /部署流程需要先运行全部测试再发布/)
   assert.doesNotMatch(injected, /用户偏好简洁中文回复/)
+  await cleanup?.()
+})
+
+test("idle audit timeout aborts the generate request via AbortSignal and falls back to generic continuation", async () => {
+  assert.equal(plugin.id, "stayAlive")
+  const h = harness({ curateTimeoutMs: 50 })
+  const cleanup = await plugin.setup(h.ctx)
+  await h.tool("task_set").execute(
+    { items: [{ text: "Timeout pending task", status: "pending" }], key: "task/timeout" },
+    { sessionID: "ses_timeout" },
+  )
+  let sawSignal = false
+  let aborted = false
+  h.ctx.session.generate = async (_input: unknown, options?: { signal?: AbortSignal }) => {
+    sawSignal = Boolean(options?.signal)
+    return await new Promise<{ text?: string }>((resolve) => {
+      if (!options?.signal) return resolve({ text: "" })
+      options.signal.addEventListener("abort", () => {
+        aborted = true
+        resolve({ text: "" })
+      })
+    })
+  }
+  const startedAt = Date.now()
+  await h.hooks["session:experimental.idle"]({ sessionID: "ses_timeout", background: [] })
+  const elapsed = Date.now() - startedAt
+  assert.ok(elapsed < 2000, `audit idle hook should respect timeout, took ${elapsed}ms`)
+  assert.equal(sawSignal, true)
+  assert.equal(aborted, true)
+  assert.equal(h.synthetics.length, 1)
+  assert.match(String(h.synthetics[0].text), /Timeout pending task/)
+  assert.doesNotMatch(String(h.synthetics[0].text), /Audit verdict:/)
+  await cleanup?.()
+})
+
+test("pinned injection respects project/session scopes and task tools persist human fields", async () => {
+  const h = harness()
+  const cleanup = await plugin.setup(h.ctx)
+  await h.tool("memory_save").execute(
+    { content: "PINNED_CURRENT_PROJECT_RULE", kind: "requirement", key: "req/current", pinned: true },
+    { sessionID: "ses_scope" },
+  )
+  await h.tool("memory_save").execute(
+    {
+      content: "PINNED_OTHER_PROJECT_SECRET",
+      kind: "requirement",
+      key: "req/other",
+      pinned: true,
+      scope: "project:/somewhere/else",
+    },
+    { sessionID: "ses_scope" },
+  )
+  const event: any = {
+    sessionID: "ses_scope",
+    prompt: { prompt: { text: "unrelated prompt" } },
+    system: [{ text: "BASE" }],
+    messages: [],
+    tools: {},
+  }
+  await h.hooks["session:context"](event)
+  const injected = String(event.system[0].text)
+  assert.match(injected, /PINNED_CURRENT_PROJECT_RULE/)
+  assert.doesNotMatch(injected, /PINNED_OTHER_PROJECT_SECRET/)
+
+  const created = await h.tool("task_set").execute(
+    {
+      items: [{ text: "Task with metadata", status: "pending" }],
+      key: "task/meta",
+      title: "Release checklist",
+      goal: "Ship safely",
+      description: "Detailed steps",
+    },
+    { sessionID: "ses_scope" },
+  )
+  assert.match(String(created.content), /Release checklist/)
+  const listed = await h.tool("task_list").execute({}, { sessionID: "ses_scope" })
+  assert.match(String(listed.content), /title="Release checklist"/)
+  assert.match(String(listed.content), /goal="Ship safely"/)
   await cleanup?.()
 })

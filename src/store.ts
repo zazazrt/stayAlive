@@ -163,18 +163,70 @@ const require = createRequire(import.meta.url)
 
 let cachedModule: SqliteModule | undefined
 
+function wrapBetterSqlite(mod: unknown): SqliteModule | undefined {
+  const candidate = mod as { DatabaseSync?: unknown; Database?: unknown; default?: unknown }
+  const Ctor =
+    typeof candidate?.DatabaseSync === "function"
+      ? candidate.DatabaseSync
+      : typeof candidate?.Database === "function"
+        ? candidate.Database
+        : typeof candidate?.default === "function"
+          ? candidate.default
+          : typeof mod === "function"
+            ? mod
+            : undefined
+  if (typeof Ctor !== "function") return undefined
+  type RawStatement = {
+    run(...params: unknown[]): { changes?: number; lastInsertRowid?: number | bigint }
+    get(...params: unknown[]): Record<string, unknown> | undefined
+    all(...params: unknown[]): Record<string, unknown>[]
+  }
+  type RawDatabase = {
+    exec(sql: string): void
+    prepare(sql: string): RawStatement
+    close(): void
+  }
+  return {
+    DatabaseSync: class {
+      private db: RawDatabase
+      constructor(location: string, options?: Record<string, unknown>) {
+        this.db = new (Ctor as new (location: string, options?: Record<string, unknown>) => RawDatabase)(location, options)
+      }
+      exec(sql: string): void {
+        this.db.exec(sql)
+      }
+      prepare(sql: string): SqliteStatement {
+        const statement = this.db.prepare(sql)
+        return {
+          run: (...params: unknown[]) => statement.run(...params),
+          get: (...params: unknown[]) => statement.get(...params),
+          all: (...params: unknown[]) => statement.all(...params),
+        }
+      }
+      close(): void {
+        this.db.close()
+      }
+    },
+  }
+}
+
 function loadSqlite(): SqliteModule {
   if (cachedModule) return cachedModule
   const names = ["node:sqlite", "better-sqlite3"]
   const errors: string[] = []
   for (const name of names) {
     try {
-      const mod = require(name) as SqliteModule
-      if (typeof mod.DatabaseSync === "function") {
-        cachedModule = mod
-        return mod
+      const mod = require(name)
+      if (mod && typeof mod === "object" && typeof (mod as SqliteModule).DatabaseSync === "function") {
+        cachedModule = mod as SqliteModule
+        return cachedModule
       }
-      errors.push(`${name}: missing DatabaseSync`)
+      const wrapped = wrapBetterSqlite(mod)
+      if (wrapped) {
+        cachedModule = wrapped
+        return wrapped
+      }
+      errors.push(`${name}: unsupported exports`)
     } catch (error) {
       errors.push(`${name}: ${error instanceof Error ? error.message : String(error)}`)
     }
@@ -275,6 +327,25 @@ function normalizeKey(key: string | null | undefined): string | null {
 function clampImportance(value: number | undefined): number {
   if (value === undefined || Number.isNaN(value)) return 3
   return Math.max(1, Math.min(5, Math.round(value)))
+}
+
+function reconcileTaskState(
+  kind: MemoryKind,
+  status: string | null,
+  items: readonly TaskRowItem[] | undefined,
+  completedAt: number | null,
+): { status: string | null; completed_at: number | null } {
+  if (kind !== "task") return { status, completed_at: completedAt }
+  if (!items || items.length === 0) return { status: status ?? "active", completed_at: completedAt }
+  const terminal = items.every((item) => item.status === "completed" || item.status === "cancelled")
+  if (terminal) {
+    if (status === "archived" || status === "cancelled") return { status, completed_at: completedAt }
+    const hasCompleted = items.some((item) => item.status === "completed")
+    if (hasCompleted) return { status: "completed", completed_at: completedAt ?? Date.now() }
+    return { status: status === "paused" ? "paused" : "cancelled", completed_at: null }
+  }
+  if (status === "completed") return { status: "active", completed_at: null }
+  return { status: status ?? "active", completed_at: completedAt }
 }
 
 function asStringOrNull(value: unknown): string | null {
@@ -596,12 +667,11 @@ export class MemoryStore {
     if (tableExists(db, "memory_reads")) {
       reads = db.prepare("SELECT memory_id, session_id, read_at FROM memory_reads").all() as typeof reads
     }
-    db.exec("DROP TABLE IF EXISTS memory_reads")
-    db.exec("DROP TABLE IF EXISTS memories")
-    db.exec("DELETE FROM meta WHERE key = 'schema_version'")
-    db.exec(CREATE_READS_SCHEMA)
-
     const migrate = () => {
+      db.exec("DROP TABLE IF EXISTS memory_reads")
+      db.exec("DROP TABLE IF EXISTS memories")
+      db.exec("DELETE FROM meta WHERE key = 'schema_version'")
+      db.exec(CREATE_READS_SCHEMA)
       for (const row of rows) {
         const oldId = asNumber(row.id)
         if (oldId === undefined) continue
@@ -1112,13 +1182,16 @@ export class MemoryStore {
           : kind === "task"
             ? deriveHeadingTitle(content) ?? null
             : deriveTitle(content) ?? null
+    const items = kind === "task" ? this.taskItemsFromContent(content) : undefined
+    const statusRaw = normalizeStatus(kind, input.status ?? defaultStatus(kind))
+    const reconciled = reconcileTaskState(kind, statusRaw, items, null)
     return {
       id: 0,
       key,
       kind,
       content,
       title,
-      status: normalizeStatus(kind, input.status ?? defaultStatus(kind)),
+      status: reconciled.status,
       category:
         input.category !== undefined && input.category !== null && String(input.category).trim() !== ""
           ? String(input.category).trim().toLowerCase()
@@ -1150,8 +1223,8 @@ export class MemoryStore {
       updated_at: now,
       last_read_at: null,
       read_count: 0,
-      completed_at: null,
-      readItems: kind === "task" ? this.taskItemsFromContent(content) : undefined,
+      completed_at: reconciled.completed_at,
+      readItems: items,
     }
   }
 
@@ -1186,12 +1259,12 @@ export class MemoryStore {
     if (kind === "requirement" && status === "completed") status = "fulfilled"
     if ((kind === "goal" || kind === "task") && status === "fulfilled") status = "completed"
 
-    const completedAt =
-      kind === existing.kind && existing.completed_at !== null
+    const terminalStatus = status === "completed" || status === "fulfilled"
+    let completedAt = terminalStatus
+      ? kind === existing.kind && existing.completed_at !== null
         ? existing.completed_at
-        : status === "completed" || status === "fulfilled"
-          ? now
-          : null
+        : now
+      : null
 
     const tags = input.tags !== undefined ? normalizeTags(input.tags) : existing.tags
     const scope =
@@ -1212,6 +1285,11 @@ export class MemoryStore {
     if (kind === "task") {
       if (kindChanged || contentChanged) items = this.taskItemsFromContent(content)
       else items = existing.readItems ?? this.taskItemsFromContent(existing.content)
+    }
+    if (kind === "task") {
+      const reconciled = reconcileTaskState(kind, status, items, completedAt)
+      status = reconciled.status
+      completedAt = reconciled.completed_at
     }
 
     let description = existing.description
@@ -1381,7 +1459,9 @@ export class MemoryStore {
 
   getByKey(key: string): MemoryRecord | undefined {
     const db = this.connection()
-    const index = this.getIndex(db, undefined, key)
+    const normalized = normalizeKey(key)
+    if (!normalized) return undefined
+    const index = this.getIndex(db, undefined, normalized)
     if (!index) return undefined
     const record = this.getFullById(db, index.id)
     return record ? this.toFacade({ ...record }) : undefined
@@ -1415,7 +1495,9 @@ export class MemoryStore {
       return Number(result.changes ?? 0) > 0
     }
     if (key !== undefined) {
-      const result = db.prepare("DELETE FROM memory_index WHERE key = ?").run(key)
+      const normalized = normalizeKey(key)
+      if (!normalized) return false
+      const result = db.prepare("DELETE FROM memory_index WHERE key = ?").run(normalized)
       return Number(result.changes ?? 0) > 0
     }
     return false
@@ -1515,7 +1597,9 @@ export class MemoryStore {
   readSessionMemories(sessionId: string, limit = 20): MemoryRecord[] {
     const db = this.connection()
     const rows = db
-      .prepare("SELECT memory_id FROM memory_reads WHERE session_id = ? ORDER BY read_at DESC LIMIT ?")
+      .prepare(
+        "SELECT memory_id FROM memory_reads WHERE session_id = ? ORDER BY read_at DESC, memory_id DESC LIMIT ?",
+      )
       .all(sessionId, limit)
     const records: MemoryRecord[] = []
     for (const row of rows) {

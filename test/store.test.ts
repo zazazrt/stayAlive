@@ -96,3 +96,39 @@ test("memory store persists to a file database", async () => {
     await fs.rm(dir, { recursive: true, force: true })
   }
 })
+
+test("task list status reconciles automatically when items complete, cancel or reopen", async () => {
+  const store = new MemoryStore(":memory:")
+  const list = store.upsert({
+    kind: "task",
+    key: "task/sync",
+    title: "Sync status",
+    content: "- [ ] Step one\n- [/] Step two",
+    scope: "project:/apps/demo",
+  })
+  assert.equal(list.status, "active")
+  assert.equal(list.completed_at, null)
+
+  const doneOne = store.update(list.id, { content: "- [x] Step one\n- [/] Step two" })
+  assert.equal(doneOne?.status, "active")
+
+  const doneAll = store.update(list.id, { content: "- [x] Step one\n- [x] Step two" })
+  assert.equal(doneAll?.status, "completed")
+  assert.ok(typeof doneAll?.completed_at === "number")
+
+  const reopened = store.update(list.id, { content: "- [x] Step one\n- [ ] Step two" })
+  assert.equal(reopened?.status, "active")
+  assert.equal(reopened?.completed_at, null)
+
+  const cancelledOnly = store.update(list.id, { content: "- [-] Step one\n- [-] Step two" })
+  assert.equal(cancelledOnly?.status, "cancelled")
+
+  const goal = store.upsert({ kind: "goal", key: "goal/reopen", content: "Ship", status: "active" })
+  const completedGoal = store.update(goal.id, { status: "completed" })
+  assert.equal(completedGoal?.status, "completed")
+  assert.ok(typeof completedGoal?.completed_at === "number")
+  const reopenedGoal = store.update(goal.id, { status: "active" })
+  assert.equal(reopenedGoal?.status, "active")
+  assert.equal(reopenedGoal?.completed_at, null)
+  store.close()
+})

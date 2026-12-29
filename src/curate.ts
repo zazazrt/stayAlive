@@ -57,8 +57,10 @@ function slugify(value: string): string {
     .slice(0, 60)
 }
 
-function fallbackKey(prefix: string, content: string): string {
-  return `auto/${prefix}/${hashText(content)}`
+function fallbackKey(prefix: string, identity: string): string {
+  const slug = slugify(identity)
+  if (slug.length >= 3) return `auto/${prefix}/${slug.slice(0, 48)}`
+  return `auto/${prefix}/${hashText(identity)}`
 }
 
 function resolveScope(value: string | null | undefined, context: CurateContext, fallback?: string): string {
@@ -111,7 +113,7 @@ function applyMemoryUpdate(
   context: CurateContext,
   update: AuditMemoryUpdate,
 ): "upserted" | "deleted" | "skipped" {
-  const tableRaw = update.table ?? update.kind ?? update.table
+  const tableRaw = update.table ?? update.kind
   const kind = normalizeKind(tableRaw ?? "")
   if (!kind || !MEMORY_TABLES.includes(kind)) return "skipped"
   const action = (update.action ?? "upsert").trim().toLowerCase()
@@ -126,10 +128,7 @@ function applyMemoryUpdate(
   if (action !== "upsert" && action !== "create" && action !== "update" && action !== "add") return "skipped"
 
   const existing = key ? store.getByKey(key) : undefined
-  if (existing && existing.kind !== kind) {
-    // audit cannot rewrite a key across human tables unless explicitly allowed: route via update kind
-    if (!MEMORY_TABLES.includes(existing.kind)) return "skipped"
-  }
+  if (existing && existing.kind !== kind) return "skipped"
 
   const content =
     update.content !== undefined && update.content !== null && update.content.trim() !== ""
@@ -137,7 +136,12 @@ function applyMemoryUpdate(
       : undefined
   if (!existing && !content) return "skipped"
 
-  const resolvedKey = key ?? fallbackKey(kind, content ?? "")
+  const resolvedKey =
+    key ??
+    fallbackKey(
+      kind,
+      (update.title ?? "").trim() || (update.topic ?? "").trim() || content || "",
+    )
   const scope = update.scope !== undefined ? resolveScope(update.scope, context, existing?.scope ?? context.projectScope) : existing?.scope ?? context.projectScope
 
   const shared = {
@@ -198,22 +202,27 @@ function applyTaskListUpdate(
 
   const items = draftsFromAudit(update.items)
   const existingByKey = key ? store.getByKey(key) : undefined
+  if (existingByKey && existingByKey.kind !== "task") return "skipped"
   const existing =
     existingByKey?.kind === "task"
       ? existingByKey
-      : resolveTaskList(store, context, { list_key: key ?? undefined })
+      : key
+        ? undefined
+        : resolveTaskList(store, context, { list_title: update.title ?? null })
   const titleInput = update.title !== undefined && update.title !== null && update.title.trim() !== "" ? update.title.trim() : undefined
   const resolvedKey =
     key ??
-    (existing?.key ?? undefined) ??
-    fallbackKey("task", `${titleInput ?? ""}|${update.goal ?? ""}|${items?.map((item) => item.text).join("|") ?? ""}`)
+    existing?.key ??
+    fallbackKey(
+      "task",
+      titleInput ?? update.goal ?? items?.map((item) => item.text).join(" | ") ?? "",
+    )
 
   if (existing && existing.kind === "task") {
-    const content = items ? renderTaskContent(items) : update.description !== undefined && existing.content === "" ? "" : undefined
     store.update(existing.id, {
       kind: "task",
       source: "audit",
-      ...(items ? { content } : {}),
+      ...(items ? { content: renderTaskContent(items) } : {}),
       ...(titleInput !== undefined ? { title: titleInput } : {}),
       ...(update.description !== undefined ? { description: update.description } : {}),
       ...(update.goal !== undefined ? { goal: update.goal } : {}),
@@ -314,6 +323,7 @@ function applyGoalUpdate(
   }
   if (action !== "upsert" && action !== "create" && action !== "update" && action !== "add") return false
   const existing = key ? store.getByKey(key) : undefined
+  if (existing && existing.kind !== "goal") return false
   const objective =
     update.objective !== undefined && update.objective !== null && update.objective.trim() !== ""
       ? update.objective.trim()
@@ -321,7 +331,8 @@ function applyGoalUpdate(
         ? update.content.trim()
         : undefined
   if (!existing && !objective) return false
-  const resolvedKey = key ?? existing?.key ?? fallbackKey("goal", objective ?? "")
+  const resolvedKey =
+    key ?? existing?.key ?? fallbackKey("goal", (update.title ?? "").trim() || objective || "")
   const scope = update.scope !== undefined ? resolveScope(update.scope, context, existing?.scope ?? context.projectScope) : existing?.scope ?? context.projectScope
 
   if (existing && existing.kind === "goal") {
