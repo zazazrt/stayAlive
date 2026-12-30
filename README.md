@@ -7,9 +7,15 @@ Long-term memory for [OpenCode](https://opencode.ai) agents backed by SQLite. On
 - **Human-readable SQLite tables** — dedicated tables `requirements`, `preferences`, `important_info`, `key_memories`, `skills`, `goals`, `task_lists`, `task_items` instead of one generic blob table (`node:sqlite`, no native addon required on Node.js >= 22).
 - **Autonomous memory curation** — after each user turn, when the session goes idle stayAlive calls OpenCode's session generate API (`ctx.session.generate`, which uses the session's currently configured model and conversation context) to extract/update requirements, preferences, important info, key memories, skills, goals and task lists without the user typing commands.
 - **API-driven task/goal audit** — before letting OpenCode stop with unfinished task lists or active goals, stayAlive asks the same configured model to audit the conversation for concrete evidence, applies returned task/goal status updates automatically, and only stops when the audit proves completion or reports blocked.
-- **Continuous work until done** — when the audit says `continue`, stayAlive sends an instruction through OpenCode's synthetic input (`ctx.session.synthetic`) so OpenCode keeps running on its currently configured model/agent; stall and continuation limits prevent infinite loops.
+- **Continuous work until done** — when the audit says `continue`, stayAlive sends an instruction through OpenCode's synthetic input (`ctx.session.synthetic`) so OpenCode keeps running on its currently configured model/agent; progress evidence, stall/continuation limits and budget governance prevent runaway loops.
+- **Durable autonomous worker** — per-session worker state (`worker_state` table: lifecycle status/phase, focus goal/task, cycle/stall/heartbeat counters, budgets, automation id) survives OpenCode restarts; loop state is persisted in both plugin storage and SQLite.
+- **Heartbeat scheduling & recovery** — when a continuation burst stops with unfinished tasks/goals, stayAlive registers an OpenCode automation (`ctx.experimental.automation`, prompt action every `heartbeatIntervalMs`) containing current goals/tasks/journal/next step. On wakeup it removes the old automation, resumes work, and recreates a fresh heartbeat with updated state at the next stop. Blocked/user-completed/paused work removes the automation.
+- **Autonomous planning** — when active goals exist without an actionable checklist, stayAlive asks the configured model to decompose them into concrete verifiable task checklist items/goals via the same JSON decision contract (`ctx.session.generate`).
+- **Reflection & replanning** — after `maxTaskStalls` stalled idle rounds or exhausted continuation count, stayAlive asks the model to diagnose why progress stalled and choose a materially different strategy, updating task lists/goals/memories and feeding the revised next step into the next continuation or reporting `blocked`.
+- **Work journal & handoff memory** — decisions, plans, attempts, failures, verification evidence, reflections, blockers and handoff notes are persisted per session/project in `work_journal` and injected into continuation reminders, planning/reflection prompts, heartbeat prompts and `/memory`; agents can also use `work_log_add` / `work_log_list` / `work_status`.
+- **Evidence-based progress & budget governance** — read-only commands do not count as progress; meaningful writes/tests/task updates/file mutations/plugin updates or checklist/goal hash changes reset stalls. Time (`maxRunMs`), heartbeat (`maxHeartbeats`), context-estimate (`maxEstimatedChars`) and consecutive generation failure (`maxConsecutiveFailures`) budgets pause the worker cleanly instead of looping.
 - **Dynamic context injection & lookup** — pinned memories plus keyword-relevant memories are injected into every primary request through system-prompt replacement (`context` hook), never persisted as stale synthetic history; scopes include `global`, project and current session.
-- **Agent tools** — `memory_save`, `memory_list`, `memory_read`, `memory_update`, `memory_delete`, `memory_stats`, `task_list`, `task_set`, `task_add`, `task_update`.
+- **Agent tools** — `memory_save`, `memory_list`, `memory_read`, `memory_update`, `memory_delete`, `memory_stats`, `task_list`, `task_set`, `task_add`, `task_update`, `work_log_add`, `work_log_list`, `work_status`.
 - **Skills from memory** — records stored in the `skills` table (`kind: "skill"`) are registered dynamically as OpenCode skills (`stayalive-memory-*`) and reloaded when memory changes.
 - **Scoped memories** — writes default to `project:<location directory>` for general memories and `session:<sessionID>` for task lists; reads default to project scopes plus `global` and current session.
 - **Legacy migration** — existing v1 databases with the generic `memories` table are migrated automatically into the human tables preserving ids, keys, tags, task items and read history.
@@ -89,6 +95,9 @@ Memories are never injected for title generation, compaction, `generate` audits 
 | `task_set` | Create or replace a task checklist memory with ordered items and statuses (`pending`, `in_progress`, `completed`, `cancelled`), plus optional `title`, `goal`, `description`. Target via `memory_id` or `key`; new lists default to scope `session:<sessionID>`. |
 | `task_add` | Append task items to an existing checklist memory or create one when no `memory_id`/`key` exists. |
 | `task_update` | Update one item's status or text by `memory_id` and zero-based `index`. |
+| `work_log_add` | Append a persistent work-journal entry (`progress`, `decision`, `attempt`, `failure`, `reflection`, `verification`, `handoff`, `plan`, `blocker`, `note`) with optional details/next_step/evidence/tags/goal_id/task_id. |
+| `work_log_list` | List recent journal entries for the current session/project with optional `kind`, `since_ms`, `limit`. |
+| `work_status` | Show worker lifecycle status/phase, focus ids, counters, automation id, budget limits, pending item/goal counts and recent journal lines. |
 
 Goals are stored like other memories with `kind: "goal"` (`status`: `active`, `paused`, `completed`, `cancelled`) via `memory_save` / `memory_update`, or created automatically by the idle audit.
 
@@ -131,12 +140,17 @@ Once enabled the plugin works without any user command:
    - `done`: active goals are marked completed when no unfinished checklist items remain, and no continuation is sent. If pending items somehow still remain, stayAlive refuses to blindly stop and reminds the model to reconcile checklist statuses with evidence.
    - `blocked`: stayAlive stops reminding until the next user prompt.
    - `continue`: stayAlive sends a continuation directive through `ctx.session.synthetic({ sessionID, text, metadata })`. Synthetic input wakes OpenCode's own runner on the session's currently configured model and agent, including unfinished task items, active goals, and the audit reason/next step.
-5. **Loop safety**:
-   - Progress is detected when any tool executes for that session or when pending task/goal content hash changes between reminders.
-   - `maxTaskContinuations` caps total reminders per user-turn cycle (default `10`); `maxTaskStalls` stops reminders after consecutive idle rounds without progress (default `3`).
-   - Audit generation is bounded by `curateTimeoutMs`; failed/unparseable audits fall back to the existing task/goal state and normal continuation/stall rules.
+5. **Loop safety & durable worker orchestration**:
+   - Progress (`evidenceProgress`, default `true`) is detected when pending task/goal checklist content hash changes or when meaningful tool activity occurs (file writes/edits, shell commands that mutate/build/test/install/commit, plugin memory/task/work-log mutations). Read-only commands such as `ls`, `cat`, `git status`, `grep` do not reset stalls.
+   - `maxTaskContinuations` caps total reminders per user-turn cycle (default `10`); `maxTaskStalls` triggers reflection/replanning after consecutive idle rounds without progress (default `3`).
+   - When stalls/continuations reach their limit, stayAlive runs an autonomous reflection pass (`reflection`, default `true`, capped by `maxReflections`) before stopping; the reflection can rewrite tasks/goals, add memories, mark blocked, or supply a new strategy. If reflection is disabled/exhausted/fails, the burst stops cleanly.
+   - When a burst stops with unfinished tasks/goals, stayAlive schedules a fresh OpenCode heartbeat automation (`heartbeat`, default `true`, every `heartbeatIntervalMs`, default 15 minutes; prompt automations require at least one minute). Each stop replaces the automation so its prompt carries current state/journal. Heartbeat wakeups increment `heartbeat_count`, remove the old automation while work runs, and resume the loop like a human returning to work. Work marked `blocked`, paused by budget, or completed removes the automation.
+   - When active goals exist but no checklist blocks remain, an autonomous planning pass (`planning`, default `true`, capped by `maxPlans`) decomposes the goal into concrete executable checklist items.
+   - Governance budgets pause the worker (`status=paused`, `pause_reason=...`) rather than looping forever: wall-clock run time `maxRunMs` (default 7 days), heartbeat count `maxHeartbeats` (default `1000`), estimated prompt/output/synthetic chars `maxEstimatedChars`, and consecutive failed/unparseable generation calls `maxConsecutiveFailures` (default `20`).
+   - Worker state (`worker_state`) and journal (`work_journal`) live in SQLite; loop progress counts/hashes mirror there so restart recovery does not lose continuation cycle counts. `/memory`, `work_status`, reminders, planning/reflection and heartbeat prompts include recent journal handoff notes.
+   - Audit generation is bounded by `curateTimeoutMs`; failed/unparseable audits increment failures and fall back to task/goal state and continuation/stall rules, subject to failure budget.
    - Child/subagent sessions (`parentID`) and forked sessions are ignored so only root sessions drive reminders.
-   - Manual stop/interrupt does not trigger the idle hook; `prompt` resets loop state on every new user prompt.
+   - Manual stop/interrupt does not trigger the idle hook; `prompt` resets loop state on every new user prompt. Non-heartbeat user prompts reset blockers/pause/failure/heartbeat budgets; heartbeat prompts preserve counters except heartbeat count.
 
 Task checklist format stored in `task_items` (rendered into facade content):
 
@@ -172,6 +186,19 @@ Statuses: `[ ]`/bullet lines `pending`, `[/]` or `[~]` `in_progress`, `[x]` `com
 | `audit` | `true` | Use the generated-model API to audit unfinished tasks/goals for evidence before allowing continuation. |
 | `curateTimeoutMs` | `120000` | Timeout in ms for one audit generation call (50–600000); timed-out requests are aborted with AbortSignal. |
 | `maxCuratedUpdates` | `30` | Maximum memory/goal/task updates applied from one audit response (1–100). |
+| `planning` | `true` | Automatically decompose active goals without actionable checklists into concrete task lists via `ctx.session.generate`. |
+| `maxPlans` | `50` | Maximum planning attempts per autonomous run before waiting for a new user prompt (0–1000; `0` disables planning attempts). |
+| `reflection` | `true` | Run autonomous reflection/replanning after stalls or exhausted continuation count. |
+| `maxReflections` | `50` | Maximum reflection attempts per autonomous run before falling back to stop/heartbeat (0–1000; `0` disables reflection attempts). |
+| `evidenceProgress` | `true` | Count only meaningful tool activity plus checklist hash changes as progress; when `false`, any executed tool counts as activity for backward compatibility. |
+| `journal` | `true` | Persist and inject work journal entries (`work_journal` table). Explicit `work_log_add` tool always stores entries. |
+| `maxJournalEntries` | `500` | Maximum journal entries retained per project (50–10000); older entries are pruned automatically. |
+| `heartbeat` | `true` | Schedule OpenCode prompt automation (`ctx.experimental.automation`) when a continuation burst stops with unfinished tasks/goals; requires automations enabled in OpenCode config (default enabled). |
+| `heartbeatIntervalMs` | `900000` | Heartbeat repeat interval in ms (5000–604800000); prompt automations are clamped to at least 60000ms to satisfy OpenCode's minimum prompt interval. |
+| `maxHeartbeats` | `1000` | Maximum heartbeat wakeups per autonomous run before pausing (0–100000; `0` means unlimited). |
+| `maxConsecutiveFailures` | `20` | Consecutive failed/unparseable audit/planning/reflection generation calls before pausing (1–1000). |
+| `maxRunMs` | `604800000` | Maximum wall-clock run duration in ms before pausing (60000–2592000000; default 7 days; `0` means unlimited). |
+| `maxEstimatedChars` | `50000000` | Maximum estimated prompt/output/synthetic characters per autonomous run before pausing (100000–1000000000; default about 12.5M tokens; `0` means unlimited). |
 
 Numeric options are rounded and clamped to their documented range; non-numeric or missing values fall back to the default. `dbPath` values support a leading `~` / `~/` expanded to your home directory (for example `~/.local/share/opencode/stayalive/memory.db`).
 
@@ -206,6 +233,8 @@ All tables share a globally unique numeric id allocated from `memory_index(id, k
 | `task_items` | Ordered checklist rows: `list_id` → `task_lists(id)` cascade, `position`, `title`, `status` (`pending/in_progress/completed/cancelled`), `notes`, timestamps, `completed_at`. |
 | `memory_index` | Global id registry: `id` autoincrement, `kind`, unique `key`; deleting it cascades all category rows and reads. |
 | `memory_reads` | Per-session access history: `memory_id` → `memory_index(id)` cascade, `session_id`, `read_at`. |
+| `work_journal` | Persistent autonomous/handoff log: `session_id`, `project_scope`, `goal_id`, `task_id`, `kind`, `summary`, `details`, `next_step`, `evidence`, JSON `tags`, `created_at`; pruned to `maxJournalEntries` per project. |
+| `worker_state` | Per-session durable worker state: `project_scope`, `directory`, `status` (`active/idle/waiting_user/blocked/paused/completed`), `phase`, active goal/task ids, `cycle_count`, `stall_count`, `heartbeat_count`, `reflection_count`, `plan_count`, `tool_calls`, `failures`, `applied_updates`, `estimated_chars`, `loop_hash`, progress/wake timestamps, `lease_until`, `automation_id`, `next_wake_at`, `last_error`, `last_summary`, `next_step`, `blocker_reason`, `pause_reason`, `started_at`, `updated_at`. |
 | `meta` | Schema metadata including `schema_version` (currently `2`). |
 
 Indexes exist on scope/pinned columns, task list status, task item ordering and read sessions. Opening an older database with the v1 generic `memories` table automatically migrates rows into the matching human tables (preserving ids, keys, tags, task checklist items and reads) and drops the legacy table.
@@ -230,6 +259,7 @@ src/
 ├── store.ts     SQLite MemoryStore: human tables schema, migration, CRUD/search/stats
 ├── tasks.ts     checklist parsing/rendering and item updates
 ├── audit.ts     autonomous auditor prompt builder and strict JSON decision parser
+├── worker.ts    heartbeat/planning/reflection prompt builders, journal formatting, tool activity classifier, worker status lines
 ├── curate.ts    applies audit decisions into human tables/goals/tasks/memories
 ├── format.ts    context injection block builder and record formatting
 └── schemas.ts   JSON Schemas for every tool's input
@@ -237,5 +267,9 @@ test/
 ├── store.test.ts          SQLite lifecycle, search, status reconciliation, file persistence
 ├── human-schema.test.ts   human table structure and legacy v1 migration
 ├── curate.test.ts         audit update routing/strict kinds/fallback keys/task matching
-└── plugin.test.ts         hooks, injection, skills, task loop, audit/timeout behavior
+├── config.test.ts         option defaults, numeric parsing and clamping
+├── format.test.ts         strict injection budget and formatting behavior
+├── tasks.test.ts          checklist parsing/fences/CRLF/task updates
+├── audit.test.ts          JSON decision candidate extraction
+└── plugin.test.ts         hooks, injection, skills, task loop, audit/timeout, planner/reflection/journal/heartbeat/budget/recovery behavior
 ```

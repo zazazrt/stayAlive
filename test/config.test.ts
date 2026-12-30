@@ -17,6 +17,19 @@ const DEFAULTS = {
   audit: true,
   curateTimeoutMs: 120000,
   maxCuratedUpdates: 30,
+  planning: true,
+  maxPlans: 50,
+  reflection: true,
+  maxReflections: 50,
+  evidenceProgress: true,
+  journal: true,
+  maxJournalEntries: 500,
+  heartbeat: true,
+  heartbeatIntervalMs: 900000,
+  maxHeartbeats: 1000,
+  maxConsecutiveFailures: 20,
+  maxRunMs: 604800000,
+  maxEstimatedChars: 50000000,
 }
 
 test("readConfig returns all defaults for empty options", () => {

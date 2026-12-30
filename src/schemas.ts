@@ -287,3 +287,72 @@ export const TaskUpdateInput: JsonSchema = {
     text: { type: "string", minLength: 1, description: "Replacement item text." },
   },
 }
+
+const journalKindSchema: JsonSchema = {
+  type: "string",
+  enum: [
+    "progress",
+    "decision",
+    "attempt",
+    "failure",
+    "reflection",
+    "verification",
+    "handoff",
+    "plan",
+    "blocker",
+    "note",
+  ],
+  description: "Work-log category: progress update, decision, attempted approach, failure with cause, reflection/replan, verification evidence, handoff note, plan change, blocker or general note.",
+}
+
+export const WorkLogAddInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["kind", "summary"],
+  properties: {
+    kind: journalKindSchema,
+    summary: { type: "string", minLength: 1, description: "Short human-readable summary of what happened or what was learned." },
+    details: { type: "string", description: "Optional longer details: commands tried, outputs, reasoning, files touched." },
+    next_step: { type: "string", description: "Optional concrete next step or handoff instruction for the next work cycle." },
+    evidence: { type: "string", description: "Optional verifiable evidence such as test output, command exit status, file path or commit hash." },
+    tags: { type: "array", items: { type: "string" }, description: "Optional lowercase keywords." },
+    goal_id: { type: "integer", minimum: 1, description: "Optional related goal memory id." },
+    task_id: { type: "integer", minimum: 1, description: "Optional related task list memory id." },
+  },
+}
+
+const journalQueryKindSchema: JsonSchema = {
+  type: "string",
+  enum: [
+    "progress",
+    "decision",
+    "attempt",
+    "failure",
+    "reflection",
+    "verification",
+    "handoff",
+    "plan",
+    "blocker",
+    "note",
+    "prompt",
+    "heartbeat",
+    "budget",
+  ],
+  description: "Filter by journal kind, including internal lifecycle kinds prompt/heartbeat/budget.",
+}
+
+export const WorkLogListInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    kind: journalQueryKindSchema,
+    limit: { type: "integer", minimum: 1, maximum: 200, description: "Maximum entries to return. Defaults to 20." },
+    since_ms: { type: "integer", minimum: 0, description: "Only entries created at or after this epoch millisecond timestamp." },
+  },
+}
+
+export const WorkStatusInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {},
+}

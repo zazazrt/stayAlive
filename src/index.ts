@@ -23,6 +23,9 @@ import {
   TaskListInput,
   TaskSetInput,
   TaskUpdateInput,
+  WorkLogAddInput,
+  WorkLogListInput,
+  WorkStatusInput,
 } from "./schemas.ts"
 import {
   MemoryStore,
@@ -31,7 +34,19 @@ import {
   type MemoryKind,
   type MemoryQuery,
   type MemoryRecord,
+  type WorkJournalEntry,
+  type WorkerState,
 } from "./store.ts"
+import {
+  buildHeartbeatPrompt,
+  buildPlanningPrompt,
+  buildReflectionPrompt,
+  classifyToolActivity,
+  formatJournalLines,
+  HEARTBEAT_MARKER,
+  previewText,
+  workerStatusLines,
+} from "./worker.ts"
 import {
   appendTaskItems,
   normalizeTaskStatus,
@@ -71,6 +86,19 @@ export interface Config {
   readonly audit: boolean
   readonly curateTimeoutMs: number
   readonly maxCuratedUpdates: number
+  readonly planning: boolean
+  readonly maxPlans: number
+  readonly reflection: boolean
+  readonly maxReflections: number
+  readonly evidenceProgress: boolean
+  readonly journal: boolean
+  readonly maxJournalEntries: number
+  readonly heartbeat: boolean
+  readonly heartbeatIntervalMs: number
+  readonly maxHeartbeats: number
+  readonly maxConsecutiveFailures: number
+  readonly maxRunMs: number
+  readonly maxEstimatedChars: number
 }
 
 export function readConfig(options: Readonly<Record<string, unknown>>): Config {
@@ -112,6 +140,19 @@ export function readConfig(options: Readonly<Record<string, unknown>>): Config {
     audit: bool("audit", true),
     curateTimeoutMs: num("curateTimeoutMs", 120000, 50, 600000),
     maxCuratedUpdates: num("maxCuratedUpdates", 30, 1, 100),
+    planning: bool("planning", true),
+    maxPlans: num("maxPlans", 50, 0, 1000),
+    reflection: bool("reflection", true),
+    maxReflections: num("maxReflections", 50, 0, 1000),
+    evidenceProgress: bool("evidenceProgress", true),
+    journal: bool("journal", true),
+    maxJournalEntries: num("maxJournalEntries", 500, 50, 10000),
+    heartbeat: bool("heartbeat", true),
+    heartbeatIntervalMs: num("heartbeatIntervalMs", 900000, 5000, 604800000),
+    maxHeartbeats: num("maxHeartbeats", 1000, 0, 100000),
+    maxConsecutiveFailures: num("maxConsecutiveFailures", 20, 1, 1000),
+    maxRunMs: num("maxRunMs", 604800000, 60000, 2592000000),
+    maxEstimatedChars: num("maxEstimatedChars", 50000000, 100000, 1000000000),
   }
 }
 
@@ -358,6 +399,20 @@ function tokenizePrompt(text: string): string[] {
   return tokens.slice(0, 24)
 }
 
+function promptTextFromEvent(event: unknown): string {
+  if (!event || typeof event !== "object") return ""
+  const record = event as Record<string, unknown>
+  const prompt = record.prompt as Record<string, unknown> | undefined
+  const nested = prompt?.prompt as Record<string, unknown> | undefined
+  const candidates = [
+    typeof prompt?.text === "string" ? prompt.text : undefined,
+    typeof nested?.text === "string" ? nested.text : undefined,
+    typeof record.text === "string" ? record.text : undefined,
+    typeof record.prompt === "string" ? record.prompt : undefined,
+  ]
+  return candidates.find((value): value is string => typeof value === "string") ?? ""
+}
+
 export default Plugin.define({
   id: PLUGIN_ID,
   async setup(ctx: Context) {
@@ -369,7 +424,8 @@ export default Plugin.define({
       console.warn(`[stayAlive] cannot open memory database at ${store.path}:`, error)
     }
 
-    const projectScope = projectScopeFor(ctx.location?.directory ?? process.cwd())
+    const projectDirectory = ctx.location?.directory ?? process.cwd()
+    const projectScope = projectScopeFor(projectDirectory)
     const readScopes = scopesForProject(projectScope)
     const sessionScopeFor = (sessionID?: string): string => (sessionID ? `session:${sessionID}` : projectScope)
     const readScopesForSession = (sessionID?: string): string[] => {
@@ -395,6 +451,283 @@ export default Plugin.define({
       if (value === "project") return projectScope
       if (value === "session") return sessionScopeFor(sessionID)
       return value
+    }
+
+    interface SessionActivity {
+      toolCalls: number
+      meaningfulCount: number
+      evidence: string[]
+      failures: string[]
+    }
+    const activityBySession = new Map<string, SessionActivity>()
+    const heartbeatUnavailableSessions = new Set<string>()
+    const activityFor = (sessionId: string): SessionActivity => {
+      let activity = activityBySession.get(sessionId)
+      if (!activity) {
+        activity = { toolCalls: 0, meaningfulCount: 0, evidence: [], failures: [] }
+        activityBySession.set(sessionId, activity)
+        while (activityBySession.size > 512) {
+          const first = activityBySession.keys().next().value
+          if (first === undefined) break
+          activityBySession.delete(first)
+        }
+      }
+      return activity
+    }
+    const takeSessionActivity = (sessionId: string): SessionActivity => {
+      const activity = activityBySession.get(sessionId)
+      activityBySession.delete(sessionId)
+      return activity ?? { toolCalls: 0, meaningfulCount: 0, evidence: [], failures: [] }
+    }
+    const workerFor = (sessionId: string): WorkerState =>
+      store.getWorkerState(sessionId) ??
+      store.updateWorkerState(sessionId, { project_scope: projectScope, directory: projectDirectory })
+    const patchWorker = (sessionId: string, patch: Parameters<typeof store.updateWorkerState>[1]): WorkerState =>
+      store.updateWorkerState(sessionId, patch)
+    const logJournal = (
+      sessionId: string | null,
+      kind: string,
+      summary: string,
+      extra: {
+        readonly details?: string | null
+        readonly next_step?: string | null
+        readonly evidence?: string | null
+        readonly tags?: readonly string[]
+        readonly goal_id?: number | null
+        readonly task_id?: number | null
+      } = {},
+    ): WorkJournalEntry | undefined => {
+      if (!config.journal) return undefined
+      try {
+        return store.addJournal({
+          session_id: sessionId,
+          project_scope: projectScope,
+          kind,
+          summary,
+          details: extra.details ?? null,
+          next_step: extra.next_step ?? null,
+          evidence: extra.evidence ?? null,
+          tags: extra.tags,
+          goal_id: extra.goal_id ?? null,
+          task_id: extra.task_id ?? null,
+          pruneLimit: config.maxJournalEntries,
+        })
+      } catch (error) {
+        console.warn("[stayAlive] failed writing work journal:", error)
+        return undefined
+      }
+    }
+    const recentJournalForSession = (sessionId: string, limit = 14): WorkJournalEntry[] => {
+      if (!config.journal) return []
+      try {
+        const entries = new Map<number, WorkJournalEntry>()
+        for (const entry of store.listJournal({ sessionId, limit: Math.min(500, limit * 3) })) entries.set(entry.id, entry)
+        for (const entry of store.listJournal({ projectScope, limit: Math.min(500, limit * 3) })) entries.set(entry.id, entry)
+        return [...entries.values()]
+          .sort((a, b) => b.created_at - a.created_at || b.id - a.id)
+          .slice(0, limit)
+      } catch {
+        return []
+      }
+    }
+    const flushSessionActivity = async (sessionId: string): Promise<SessionActivity> => {
+      const activity = takeSessionActivity(sessionId)
+      try {
+        const worker = workerFor(sessionId)
+        if (activity.toolCalls > 0) patchWorker(sessionId, { tool_calls: worker.tool_calls + activity.toolCalls })
+        if (activity.failures.length > 0 && config.journal) {
+          const recent = activity.failures.slice(-3)
+          logJournal(sessionId, "failure", previewText(recent.join("; "), 700), {
+            details: activity.failures.slice(-8).join("\n"),
+            tags: ["tool-failure"],
+          })
+        }
+      } catch (error) {
+        console.warn("[stayAlive] failed flushing session activity:", error)
+      }
+      return activity
+    }
+    const decisionChangeCounts = (
+      summary: ReturnType<typeof applyAuditDecision> | undefined,
+    ): { readonly total: number; readonly text: string } => {
+      if (!summary) return { total: 0, text: "no changes applied" }
+      const total =
+        summary.memoryUpserts +
+        summary.memoryDeletes +
+        summary.goalUpdates +
+        summary.taskListsUpserted +
+        summary.taskListsDeleted +
+        summary.taskItemUpdates
+      return {
+        total,
+        text: `memories +${summary.memoryUpserts}/-${summary.memoryDeletes}, goals=${summary.goalUpdates}, taskLists +${summary.taskListsUpserted}/-${summary.taskListsDeleted}, taskItems=${summary.taskItemUpdates}, skipped=${summary.skipped}`,
+      }
+    }
+    const recordDecisionJournal = (
+      sessionId: string,
+      decision: AuditDecision | undefined,
+      summary: ReturnType<typeof applyAuditDecision> | undefined,
+      source: string,
+      rawResponse?: string,
+    ): void => {
+      if (!decision) return
+      const status = auditVerdictStatus(decision.verdict?.status)
+      const counts = decisionChangeCounts(summary)
+      const kind =
+        status === "blocked"
+          ? "blocker"
+          : status === "done"
+            ? "verification"
+            : counts.total > 0 && summary && summary.goalUpdates + summary.taskListsUpserted > 0
+              ? "plan"
+              : counts.total > 0
+                ? "decision"
+                : "progress"
+      const summaryText =
+        `${source}: verdict=${status ?? "unknown"}${decision.verdict?.reason ? ` — ${previewText(String(decision.verdict.reason), 400)}` : ""}` +
+        ` (${counts.text})`
+      logJournal(sessionId, kind, summaryText, {
+        details: rawResponse ? previewText(rawResponse, 1200) : counts.text,
+        next_step: decision.verdict?.next_step ? String(decision.verdict.next_step) : null,
+        tags: [source],
+      })
+    }
+    type AutomationApiLike = {
+      create?: (input: unknown) => Promise<unknown>
+      delete?: (input: { automationID: string }) => Promise<unknown>
+    }
+    const automationApi = (): AutomationApiLike | undefined => {
+      try {
+        const api = (ctx as unknown as { experimental?: { automation?: AutomationApiLike } }).experimental?.automation
+        if (!api || typeof api.create !== "function" || typeof api.delete !== "function") return undefined
+        return api
+      } catch {
+        return undefined
+      }
+    }
+    const heartbeatDuration = (ms: number): string => {
+      if (ms % 3600000 === 0) return `${ms / 3600000} ${ms === 3600000 ? "hour" : "hours"}`
+      if (ms % 60000 === 0) return `${ms / 60000} ${ms === 60000 ? "minute" : "minutes"}`
+      return `${Math.max(1, Math.round(ms / 1000))} seconds`
+    }
+    const ensureHeartbeatAutomation = async (sessionId: string, refresh = false): Promise<string | null> => {
+      if (!config.tasks || config.maxTaskContinuations <= 0) return null
+      if (!config.heartbeat || heartbeatUnavailableSessions.has(sessionId)) return null
+      const api = automationApi()
+      if (!api?.create) return null
+      let worker = workerFor(sessionId)
+      if (worker.automation_id) {
+        if (!refresh) return worker.automation_id
+        if (api.delete) {
+          try {
+            await api.delete({ automationID: worker.automation_id })
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error)
+            if (!/not found/i.test(message)) console.warn("[stayAlive] failed replacing heartbeat automation:", error)
+          }
+        }
+        worker = patchWorker(sessionId, { automation_id: null, next_wake_at: null })
+      }
+      if (config.maxHeartbeats > 0 && worker.heartbeat_count >= config.maxHeartbeats) return null
+      const blocks = pendingTaskBlocks(sessionId)
+      const goals = activeGoalRecords(sessionId)
+      if (blocks.length === 0 && goals.length === 0) return null
+      try {
+        const prompt = buildHeartbeatPrompt({
+          sessionId,
+          projectScope,
+          projectDirectory,
+          state: { ...worker, heartbeat_count: worker.heartbeat_count + 1 },
+          blocks,
+          goals,
+          journal: recentJournalForSession(sessionId, 16),
+          maxHeartbeats: config.maxHeartbeats,
+        })
+        const effectiveIntervalMs = Math.max(60000, config.heartbeatIntervalMs)
+        const created = await api.create({
+          sessionID: sessionId,
+          directory: projectDirectory,
+          name: `stayAlive heartbeat ${sessionId.slice(-8)}`,
+          trigger: { type: "every", every: heartbeatDuration(effectiveIntervalMs) },
+          action: { type: "prompt", prompt },
+        })
+        const info = created as { id?: unknown; data?: { id?: unknown } } | undefined
+        const id = String(info?.id ?? info?.data?.id ?? "")
+        if (!id) throw new Error("automation create returned no id")
+        const nextWakeAt = Date.now() + effectiveIntervalMs
+        patchWorker(sessionId, { automation_id: id, next_wake_at: nextWakeAt })
+        logJournal(sessionId, "heartbeat", `Scheduled heartbeat wakeup every ${heartbeatDuration(effectiveIntervalMs)}`, {
+          details: `automation=${id} mode=every interval_ms=${effectiveIntervalMs}`,
+          next_step: worker.next_step ?? undefined,
+          tags: ["heartbeat", "scheduler"],
+        })
+        return id
+      } catch (error) {
+        heartbeatUnavailableSessions.add(sessionId)
+        const message = error instanceof Error ? error.message : String(error)
+        console.warn("[stayAlive] failed to schedule heartbeat automation:", error)
+        if (/disabled/i.test(message)) {
+          logJournal(sessionId, "note", "Heartbeat automation is unavailable because automations are disabled in OpenCode config.", {
+            tags: ["heartbeat", "disabled"],
+          })
+        } else {
+          logJournal(sessionId, "blocker", `Could not schedule heartbeat automation: ${previewText(message, 300)}`, {
+            tags: ["heartbeat", "scheduler-error"],
+          })
+        }
+        return null
+      }
+    }
+    const removeHeartbeatAutomation = async (sessionId: string): Promise<void> => {
+      const worker = store.getWorkerState(sessionId)
+      const id = worker?.automation_id
+      if (!id) return
+      const api = automationApi()
+      if (api?.delete) {
+        try {
+          await api.delete({ automationID: id })
+        } catch (error) {
+          // Automation may already have been deleted or expired; local state still clears.
+          const message = error instanceof Error ? error.message : String(error)
+          if (!/not found/i.test(message)) console.warn("[stayAlive] failed to delete heartbeat automation:", error)
+        }
+      }
+      patchWorker(sessionId, { automation_id: null, next_wake_at: null })
+    }
+    const scheduleHeartbeatAfterStop = async (sessionId: string): Promise<string | null> => {
+      const id = await ensureHeartbeatAutomation(sessionId, true)
+      if (id) {
+        const worker = store.getWorkerState(sessionId)
+        if (worker && worker.status !== "paused" && worker.status !== "completed" && worker.status !== "blocked") {
+          patchWorker(sessionId, { status: "idle", phase: "waiting" })
+        }
+      }
+      return id
+    }
+    const budgetProblem = (worker: WorkerState, now: number): string | undefined => {
+      if (config.maxRunMs > 0 && now - worker.started_at > config.maxRunMs) {
+        return `time budget exceeded (${now - worker.started_at}ms > ${config.maxRunMs}ms)`
+      }
+      if (config.maxHeartbeats > 0 && worker.heartbeat_count >= config.maxHeartbeats) {
+        return `heartbeat budget exhausted (${worker.heartbeat_count}/${config.maxHeartbeats})`
+      }
+      if (config.maxEstimatedChars > 0 && worker.estimated_chars >= config.maxEstimatedChars) {
+        return `estimated context budget exhausted (${worker.estimated_chars}/${config.maxEstimatedChars} chars)`
+      }
+      if (config.maxConsecutiveFailures > 0 && worker.failures >= config.maxConsecutiveFailures) {
+        return `consecutive failure budget exhausted (${worker.failures}/${config.maxConsecutiveFailures})`
+      }
+      return undefined
+    }
+    const pauseForBudget = async (sessionId: string, reason: string): Promise<void> => {
+      patchWorker(sessionId, { status: "paused", phase: "waiting", pause_reason: reason, next_wake_at: null })
+      logJournal(sessionId, "budget", `Autonomous worker paused: ${reason}`, {
+        next_step: store.getWorkerState(sessionId)?.next_step ?? undefined,
+        tags: ["budget", "paused"],
+      })
+      await clearLoopState(sessionId)
+      await removeHeartbeatAutomation(sessionId)
+      console.warn(`[stayAlive] paused autonomous worker for session ${sessionId}: ${reason}`)
     }
 
     await ctx.tool.transform((editor) => {
@@ -816,6 +1149,113 @@ export default Plugin.define({
           }
         },
       })
+
+      const JOURNAL_KINDS = new Set([
+        "progress",
+        "decision",
+        "attempt",
+        "failure",
+        "reflection",
+        "verification",
+        "handoff",
+        "plan",
+        "blocker",
+        "note",
+      ])
+      editor.add({
+        name: "work_log_add",
+        description:
+          "Append an entry to stayAlive's persistent work journal for this session/project: decisions made, approaches attempted, failures with cause, verification evidence, blockers, or handoff notes for the next autonomous work cycle.",
+        input: WorkLogAddInput,
+        execute: async (rawInput, context): Promise<Tool.Result> => {
+          const input = (rawInput ?? {}) as Record<string, unknown>
+          const kindRaw = asString(input.kind)?.trim().toLowerCase().replace(/[\s-]+/g, "_") ?? ""
+          if (!JOURNAL_KINDS.has(kindRaw)) throw new Error(`kind must be one of ${[...JOURNAL_KINDS].join(", ")}`)
+          const summary = asString(input.summary)?.trim()
+          if (!summary) throw new Error("summary is required")
+          const sessionId = String(context.sessionID)
+          const entry = store.addJournal({
+            session_id: sessionId,
+            project_scope: projectScope,
+            kind: kindRaw,
+            summary,
+            details: asString(input.details) ?? null,
+            next_step: asString(input.next_step) ?? null,
+            evidence: asString(input.evidence) ?? null,
+            tags: asTags(input.tags),
+            goal_id: asNumber(input.goal_id) ?? null,
+            task_id: asNumber(input.task_id) ?? null,
+            pruneLimit: config.maxJournalEntries,
+          })
+          return {
+            content: `Work journal entry #${entry.id} [${entry.kind}] recorded\n${entry.summary}${entry.next_step ? `\nNext step: ${entry.next_step}` : ""}`,
+            metadata: { id: entry.id, kind: entry.kind },
+          }
+        },
+      })
+
+      editor.add({
+        name: "work_log_list",
+        description:
+          "List recent stayAlive work journal entries for this session and project (decisions, attempts, failures, evidence, handoff notes) so work can resume without repeating mistakes.",
+        input: WorkLogListInput,
+        execute: async (rawInput, context): Promise<Tool.Result> => {
+          const input = (rawInput ?? {}) as Record<string, unknown>
+          const sessionId = String(context.sessionID)
+          const limitRaw = asNumber(input.limit)
+          const limit = Math.max(1, Math.min(200, Math.round(limitRaw ?? 20)))
+          const kind = asString(input.kind)?.trim().toLowerCase()
+          const since = asNumber(input.since_ms)
+          const entries = new Map<number, WorkJournalEntry>()
+          for (const entry of store.listJournal({
+            sessionId,
+            kind: kind || undefined,
+            since: since ?? undefined,
+            limit,
+          }))
+            entries.set(entry.id, entry)
+          for (const entry of store.listJournal({
+            projectScope,
+            kind: kind || undefined,
+            since: since ?? undefined,
+            limit,
+          }))
+            entries.set(entry.id, entry)
+          const ordered = [...entries.values()].sort((a, b) => b.created_at - a.created_at || b.id - a.id).slice(0, limit)
+          return {
+            content: `Work journal entries: ${ordered.length}\n${formatJournalLines(ordered, limit).join("\n")}`,
+            metadata: { count: ordered.length },
+          }
+        },
+      })
+
+      editor.add({
+        name: "work_status",
+        description:
+          "Show stayAlive autonomous worker state for this session: lifecycle status/phase, focus, heartbeat/automation status, budget usage, unfinished counts, latest journal and next step.",
+        input: WorkStatusInput,
+        execute: async (_rawInput, context): Promise<Tool.Result> => {
+          const sessionId = String(context.sessionID)
+          const worker = store.getWorkerState(sessionId)
+          const blocks = pendingTaskBlocks(sessionId)
+          const goals = activeGoalRecords(sessionId)
+          const lines = [
+            ...workerStatusLines(worker),
+            `Unfinished now: ${blocks.reduce((total, block) => total + block.items.length, 0)} task item(s) across ${blocks.length} list(s), ${goals.length} active goal(s).`,
+            `Budget limits: maxHeartbeats=${config.maxHeartbeats || "unlimited"}, heartbeatIntervalMs=${config.heartbeatIntervalMs}, maxConsecutiveFailures=${config.maxConsecutiveFailures}, maxRunMs=${config.maxRunMs}, maxEstimatedChars=${config.maxEstimatedChars}, maxReflections=${config.maxReflections}, maxPlans=${config.maxPlans}.`,
+            "Recent journal:",
+            ...formatJournalLines(recentJournalForSession(sessionId, 8), 8),
+          ]
+          return {
+            content: lines.join("\n"),
+            metadata: {
+              status: worker?.status ?? null,
+              phase: worker?.phase ?? null,
+              automation_id: worker?.automation_id ?? null,
+            },
+          }
+        },
+      })
     })
 
     if (config.skills) {
@@ -884,7 +1324,11 @@ export default Plugin.define({
             maxRecords: config.maxInjectRecords,
             sessionId: String(sessionID),
           })
-          const summary = `stayAlive database: ${store.path} | total ${stats.total}, pinned ${stats.pinned}, kinds ${JSON.stringify(stats.kinds)}`
+          const workerLines = workerStatusLines(store.getWorkerState(String(sessionID)))
+          const journalLines = formatJournalLines(recentJournalForSession(String(sessionID), 6), 6)
+          const summary =
+            `stayAlive database: ${store.path} | total ${stats.total}, pinned ${stats.pinned}, kinds ${JSON.stringify(stats.kinds)}\n` +
+            `${workerLines.join("\n")}\nRecent work journal:\n${journalLines.join("\n")}`
           try {
             await ctx.session.prompt({
               sessionID,
@@ -898,19 +1342,27 @@ export default Plugin.define({
       })
     })
 
-    const activityBySession = new Map<string, boolean>()
-    const markSessionActive = (sessionId: string): void => {
-      activityBySession.delete(sessionId)
-      activityBySession.set(sessionId, true)
-      while (activityBySession.size > 512) {
-        const first = activityBySession.keys().next().value
-        if (first === undefined) break
-        activityBySession.delete(first)
-      }
-    }
     await ctx.tool.hook("execute.after", async (event) => {
       try {
-        markSessionActive(String(event.sessionID))
+        const sessionId = String(event.sessionID)
+        const activity = activityFor(sessionId)
+        activity.toolCalls += 1
+        const classification = classifyToolActivity({
+          tool: event.tool,
+          status: event.status,
+          input: event.input,
+        })
+        if (classification.meaningful) {
+          activity.meaningfulCount += 1
+          if (classification.evidence) {
+            activity.evidence.push(classification.evidence)
+            if (activity.evidence.length > 20) activity.evidence.shift()
+          }
+        }
+        if (classification.failure) {
+          activity.failures.push(classification.failure)
+          if (activity.failures.length > 20) activity.failures.shift()
+        }
       } catch {
         // ignore activity bookkeeping errors
       }
@@ -1054,13 +1506,13 @@ export default Plugin.define({
       state: TaskLoopState,
       goals: readonly MemoryRecord[],
       verdict?: AuditVerdict,
+      journalEntries?: readonly WorkJournalEntry[],
     ): string => {
       const MAX_REMINDER_BLOCKS = 12
       const MAX_REMINDER_ITEMS_PER_BLOCK = 60
       const MAX_REMINDER_TEXT_CHARS = 240
       const MAX_REMINDER_GOALS = 12
-      const preview = (text: string, limit: number): string =>
-        text.length > limit ? `${text.slice(0, Math.max(0, limit - 3)).trimEnd()}...` : text
+      const preview = previewText
       const lines: string[] = [
         "=== stayAlive task reminder ===",
         "You ended your turn, but stayAlive's long-term memory still records unfinished work:",
@@ -1080,7 +1532,8 @@ export default Plugin.define({
         lines.push(head)
         const shown = block.items.slice(0, MAX_REMINDER_ITEMS_PER_BLOCK)
         for (const item of shown) {
-          lines.push(`- #${block.record.id}:${item.index} [${item.status}] ${preview(item.text, MAX_REMINDER_TEXT_CHARS)}`)
+          const markerText = preview(item.text.trim(), MAX_REMINDER_TEXT_CHARS)
+          lines.push(`- #${block.record.id}:${item.index} [${item.status}] ${markerText}`)
         }
         if (block.items.length > shown.length) {
           lines.push(`- ... and ${block.items.length - shown.length} more unfinished items in this task list`)
@@ -1099,6 +1552,11 @@ export default Plugin.define({
       if (goals.length > MAX_REMINDER_GOALS) {
         lines.push(`... ${goals.length - MAX_REMINDER_GOALS} more active goals omitted`, "")
       } else if (goals.length > 0) lines.push("")
+      if (journalEntries && journalEntries.length > 0) {
+        lines.push("Recent work journal / handoff notes:")
+        lines.push(...formatJournalLines(journalEntries.slice(0, 10), 10))
+        lines.push("")
+      }
       if (verdict) {
         const statusLabel = verdict.status ?? "continue"
         lines.push(
@@ -1125,16 +1583,27 @@ export default Plugin.define({
     const readLoopState = async (sessionId: string): Promise<TaskLoopState | undefined> => {
       try {
         const raw = await ctx.storage.get(loopStateKey(sessionId))
-        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined
-        const record = raw as Record<string, unknown>
-        const count = asNumber(record.count)
-        const stalls = asNumber(record.stalls)
-        const lastHash = asString(record.lastHash)
-        if (count === undefined || stalls === undefined || lastHash === undefined) return undefined
-        return { count: Math.max(0, Math.round(count)), stalls: Math.max(0, Math.round(stalls)), lastHash }
+        if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+          const record = raw as Record<string, unknown>
+          const count = asNumber(record.count)
+          const stalls = asNumber(record.stalls)
+          const lastHash = asString(record.lastHash)
+          if (count !== undefined && stalls !== undefined && lastHash !== undefined) {
+            return { count: Math.max(0, Math.round(count)), stalls: Math.max(0, Math.round(stalls)), lastHash }
+          }
+        }
       } catch {
-        return undefined
+        // fall through to SQLite-persisted state below; it survives restarts even if plugin storage does not
       }
+      try {
+        const worker = store.getWorkerState(sessionId)
+        if (worker && worker.loop_hash !== null) {
+          return { count: worker.cycle_count, stalls: worker.stall_count, lastHash: worker.loop_hash }
+        }
+      } catch {
+        // ignore
+      }
+      return undefined
     }
 
     const writeLoopState = async (sessionId: string, state: TaskLoopState): Promise<void> => {
@@ -1147,12 +1616,28 @@ export default Plugin.define({
       } catch {
         // task loop bookkeeping is best-effort; SQLite remains authoritative for tasks
       }
+      try {
+        patchWorker(sessionId, {
+          cycle_count: state.count,
+          stall_count: state.stalls,
+          loop_hash: state.lastHash,
+        })
+      } catch (error) {
+        console.warn("[stayAlive] failed persisting loop state:", error)
+      }
     }
 
     const clearLoopState = async (sessionId: string): Promise<void> => {
       activityBySession.delete(sessionId)
       try {
         await ctx.storage.remove(loopStateKey(sessionId))
+      } catch {
+        // ignore
+      }
+      try {
+        if (store.getWorkerState(sessionId)) {
+          patchWorker(sessionId, { cycle_count: 0, stall_count: 0, loop_hash: null })
+        }
       } catch {
         // ignore
       }
@@ -1172,19 +1657,8 @@ export default Plugin.define({
     const auditGenerationAvailable = (): boolean =>
       typeof (ctx.session as unknown as { generate?: unknown }).generate === "function"
 
-    const runAuditDecision = async (
-      sessionId: string,
-      blocks: readonly { record: MemoryRecord; items: TaskItem[] }[],
-      goals: readonly MemoryRecord[],
-    ): Promise<AuditDecision | undefined> => {
+    const runGeneratedText = async (sessionId: string, prompt: string, label: string): Promise<string | undefined> => {
       if (!auditGenerationAvailable()) return undefined
-      const prompt = buildAuditPrompt({
-        projectScope,
-        sessionScope: sessionScopeFor(sessionId),
-        taskBlocks: blocks,
-        goals,
-        memories: knownMemoriesForAudit(sessionId),
-      })
       const generate = (
         ctx.session as unknown as {
           generate: (
@@ -1201,16 +1675,16 @@ export default Plugin.define({
       )
         .then((result) => (result && typeof result.text === "string" ? result.text : ""))
         .catch((error) => {
-          if (!controller?.signal.aborted) console.warn("[stayAlive] audit generate call failed:", error)
+          if (!controller?.signal.aborted) console.warn(`[stayAlive] ${label} generate call failed:`, error)
           return undefined
         })
       const timeout = new Promise<undefined>((resolve) => {
         timerId = setTimeout(() => {
           if (!settled) {
             settled = true
-            console.warn(`[stayAlive] audit timed out after ${config.curateTimeoutMs}ms for session ${sessionId}`)
+            console.warn(`[stayAlive] ${label} timed out after ${config.curateTimeoutMs}ms for session ${sessionId}`)
             try {
-              controller?.abort(new Error("stayAlive audit timed out"))
+              controller?.abort(new Error(`stayAlive ${label} timed out`))
             } catch {
               // ignore abort errors
             }
@@ -1233,10 +1707,87 @@ export default Plugin.define({
       } finally {
         if (timerId !== undefined) clearTimeout(timerId)
       }
-      if (typeof text !== "string" || text.trim() === "") return undefined
+      try {
+        const worker = workerFor(sessionId)
+        patchWorker(sessionId, {
+          estimated_chars: worker.estimated_chars + prompt.length + (typeof text === "string" ? text.length : 0),
+        })
+      } catch {
+        // usage accounting must not break generation
+      }
+      return typeof text === "string" ? text : undefined
+    }
+
+    const runAuditPass = async (
+      sessionId: string,
+      blocks: readonly { record: MemoryRecord; items: TaskItem[] }[],
+      goals: readonly MemoryRecord[],
+    ): Promise<{ readonly attempted: boolean; readonly decision?: AuditDecision; readonly text?: string }> => {
+      if (!auditGenerationAvailable()) return { attempted: false }
+      const prompt = buildAuditPrompt({
+        projectScope,
+        sessionScope: sessionScopeFor(sessionId),
+        taskBlocks: blocks,
+        goals,
+        memories: knownMemoriesForAudit(sessionId),
+      })
+      const text = await runGeneratedText(sessionId, prompt, "audit")
+      if (typeof text !== "string" || text.trim() === "") return { attempted: true }
       const decision = parseAuditDecision(text)
       if (!decision) console.warn("[stayAlive] audit returned unparseable JSON")
-      return decision
+      return { attempted: true, decision, text }
+    }
+
+    const runPlanningPass = async (
+      sessionId: string,
+    ): Promise<{ readonly attempted: boolean; readonly decision?: AuditDecision; readonly text?: string }> => {
+      if (!config.planning || !auditGenerationAvailable()) return { attempted: false }
+      const worker = workerFor(sessionId)
+      if (config.maxPlans <= 0 || worker.plan_count >= config.maxPlans) return { attempted: false }
+      const goals = activeGoalRecords(sessionId)
+      if (goals.length === 0) return { attempted: true }
+      const prompt = buildPlanningPrompt({
+        sessionId,
+        projectScope,
+        sessionScope: sessionScopeFor(sessionId),
+        goals,
+        blocks: taskBlocksForSession(sessionId, false),
+        journal: recentJournalForSession(sessionId, 14),
+        attempt: worker.plan_count + 1,
+      })
+      const text = await runGeneratedText(sessionId, prompt, "planning")
+      patchWorker(sessionId, { plan_count: workerFor(sessionId).plan_count + 1 })
+      if (typeof text !== "string" || text.trim() === "") return { attempted: true }
+      const decision = parseAuditDecision(text)
+      if (!decision) console.warn("[stayAlive] planning returned unparseable JSON")
+      return { attempted: true, decision, text }
+    }
+
+    const runReflectionPass = async (
+      sessionId: string,
+    ): Promise<{ readonly attempted: boolean; readonly decision?: AuditDecision; readonly text?: string }> => {
+      if (!config.reflection || !auditGenerationAvailable()) return { attempted: false }
+      const worker = workerFor(sessionId)
+      if (config.maxReflections <= 0 || worker.reflection_count >= config.maxReflections) return { attempted: false }
+      const blocks = pendingTaskBlocks(sessionId)
+      const goals = activeGoalRecords(sessionId)
+      if (blocks.length === 0 && goals.length === 0) return { attempted: true }
+      const prompt = buildReflectionPrompt({
+        sessionId,
+        projectScope,
+        sessionScope: sessionScopeFor(sessionId),
+        blocks,
+        goals,
+        journal: recentJournalForSession(sessionId, 18),
+        state: worker,
+        attempt: worker.reflection_count + 1,
+      })
+      const text = await runGeneratedText(sessionId, prompt, "reflection")
+      patchWorker(sessionId, { reflection_count: workerFor(sessionId).reflection_count + 1 })
+      if (typeof text !== "string" || text.trim() === "") return { attempted: true }
+      const decision = parseAuditDecision(text)
+      if (!decision) console.warn("[stayAlive] reflection returned unparseable JSON")
+      return { attempted: true, decision, text }
     }
 
     const applyDecisionSafely = (
@@ -1251,6 +1802,11 @@ export default Plugin.define({
           maxUpdates: config.maxCuratedUpdates,
         })
         if (summary.errors.length > 0) console.warn("[stayAlive] audit update errors:", summary.errors.join("; "))
+        const counts = decisionChangeCounts(summary)
+        if (counts.total > 0) {
+          const worker = workerFor(sessionId)
+          patchWorker(sessionId, { applied_updates: worker.applied_updates + counts.total })
+        }
         return summary
       } catch (error) {
         console.warn("[stayAlive] failed applying audit updates:", error)
@@ -1258,12 +1814,135 @@ export default Plugin.define({
       }
     }
 
-    if ((config.tasks && config.maxTaskContinuations > 0) || config.curate || config.audit) {
+    const reloadSkillsAfterSummary = async (summary: ReturnType<typeof applyAuditDecision> | undefined): Promise<void> => {
+      if (
+        !summary ||
+        !config.skills ||
+        summary.memoryUpserts + summary.memoryDeletes <= 0 ||
+        typeof ctx.skill.reload !== "function"
+      )
+        return
+      try {
+        await ctx.skill.reload()
+      } catch (error) {
+        console.warn("[stayAlive] failed to reload skills after audit:", error)
+      }
+    }
+
+    const markBlockedSession = async (sessionId: string, reason: string | undefined, nextStep?: string | null): Promise<void> => {
+      await clearLoopState(sessionId)
+      const blocks = pendingTaskBlocks(sessionId)
+      const goals = activeGoalRecords(sessionId)
+      const text = previewText(reason ?? "Blocked waiting for user input", 600)
+      patchWorker(sessionId, {
+        status: "blocked",
+        phase: "waiting",
+        blocker_reason: text,
+        pause_reason: null,
+        next_step: nextStep ?? null,
+        last_summary: `Blocked: ${text}`,
+        active_goal_id: goals[0]?.id ?? null,
+        active_task_id: blocks[0]?.record.id ?? null,
+        next_wake_at: null,
+      })
+      await removeHeartbeatAutomation(sessionId)
+    }
+
+    const markCompletedSession = async (sessionId: string, reason: string): Promise<void> => {
+      const before = store.getWorkerState(sessionId)
+      const hadWork =
+        before !== undefined &&
+        before.status !== "completed" &&
+        before.status !== "idle" &&
+        (before.cycle_count > 0 ||
+          before.heartbeat_count > 0 ||
+          before.reflection_count > 0 ||
+          before.plan_count > 0 ||
+          before.applied_updates > 0)
+      await clearLoopState(sessionId)
+      patchWorker(sessionId, {
+        status: hadWork ? "completed" : "idle",
+        phase: "observe",
+        active_goal_id: null,
+        active_task_id: null,
+        blocker_reason: null,
+        pause_reason: null,
+        next_wake_at: null,
+        next_step: null,
+        last_summary: reason,
+      })
+      await removeHeartbeatAutomation(sessionId)
+      if (hadWork) logJournal(sessionId, "verification", reason, { tags: ["completed"] })
+    }
+
+    if (
+      (config.tasks && config.maxTaskContinuations > 0) ||
+      config.curate ||
+      config.audit ||
+      config.planning ||
+      config.reflection ||
+      config.heartbeat ||
+      config.journal ||
+      config.evidenceProgress
+    ) {
       await ctx.session.hook("prompt", async (event) => {
-        const sessionId = String(event.sessionID)
-        activityBySession.delete(sessionId)
-        if (config.tasks) await clearLoopState(sessionId)
-        if (config.curate) markDirtyAudit(sessionId)
+        try {
+          const sessionId = String(event.sessionID)
+          const promptText = promptTextFromEvent(event)
+          const heartbeatWake = promptText.includes(HEARTBEAT_MARKER)
+          await flushSessionActivity(sessionId)
+          const now = Date.now()
+          const worker = workerFor(sessionId)
+          if (heartbeatWake) {
+            const nextCount = worker.heartbeat_count + 1
+            await removeHeartbeatAutomation(sessionId)
+            patchWorker(sessionId, {
+              status: "active",
+              phase: "observe",
+              heartbeat_count: nextCount,
+              last_wake_at: now,
+              next_wake_at: null,
+              last_error: null,
+              blocker_reason: null,
+              pause_reason: null,
+              estimated_chars: worker.estimated_chars + promptText.length,
+            })
+            logJournal(sessionId, "heartbeat", `Heartbeat wakeup #${nextCount}`, {
+              details: previewText(promptText.replaceAll(HEARTBEAT_MARKER, ""), 600),
+              next_step: worker.next_step ?? undefined,
+              tags: ["heartbeat"],
+            })
+          } else {
+            const previousBlocker =
+              worker.status === "blocked" && worker.blocker_reason ? `Resumed after user reply; previous blocker: ${worker.blocker_reason}` : null
+            patchWorker(sessionId, {
+              status: "active",
+              phase: "observe",
+              heartbeat_count: 0,
+              reflection_count: 0,
+              plan_count: 0,
+              failures: 0,
+              pause_reason: null,
+              blocker_reason: null,
+              started_at: now,
+              next_wake_at: null,
+              last_error: null,
+              estimated_chars: promptText.length,
+            })
+            logJournal(sessionId, "prompt", `User request: ${previewText(promptText || "(empty prompt)", 500)}`, {
+              details: previousBlocker,
+              next_step: worker.next_step ?? undefined,
+              tags: ["user-input"],
+            })
+          }
+          heartbeatUnavailableSessions.delete(sessionId)
+          activityBySession.delete(sessionId)
+          if (config.tasks || config.reflection || config.planning || config.heartbeat)
+            await clearLoopState(sessionId)
+          if (config.curate) markDirtyAudit(sessionId)
+        } catch (error) {
+          console.warn("[stayAlive] prompt hook failed:", error)
+        }
       })
 
       await ctx.session.hook("experimental.idle", async (event) => {
@@ -1282,6 +1961,8 @@ export default Plugin.define({
           const background = Array.isArray(event.background) ? event.background : []
           if (background.length > 0) return
 
+          const activity = await flushSessionActivity(sessionId)
+          let worker = workerFor(sessionId)
           const dirtyPrompt = dirtyAuditSessions.has(sessionId)
           const preBlocks = pendingTaskBlocks(sessionId)
           const preGoals = activeGoalRecords(sessionId)
@@ -1293,35 +1974,28 @@ export default Plugin.define({
           if (shouldAudit) {
             dirtyAuditSessions.delete(sessionId)
             const auditBlocks = taskBlocksForSession(sessionId, false)
-            decision = await runAuditDecision(sessionId, auditBlocks, preGoals)
+            const auditPass = await runAuditPass(sessionId, auditBlocks, preGoals)
             if (dirtyAuditSessions.has(sessionId)) {
               // A new user prompt arrived while auditing; let its execution drive instead of applying stale results.
               return
             }
+            decision = auditPass.decision
             if (decision) {
               const summary = applyDecisionSafely(sessionId, decision)
-              if (
-                summary &&
-                config.skills &&
-                summary.memoryUpserts + summary.memoryDeletes > 0 &&
-                typeof ctx.skill.reload === "function"
-              ) {
-                try {
-                  await ctx.skill.reload()
-                } catch (error) {
-                  console.warn("[stayAlive] failed to reload skills after audit:", error)
-                }
-              }
+              await reloadSkillsAfterSummary(summary)
+              recordDecisionJournal(sessionId, decision, summary, "audit", auditPass.text)
+              worker = patchWorker(sessionId, { failures: 0 })
+            } else if (auditPass.attempted) {
+              worker = patchWorker(sessionId, { failures: worker.failures + 1 })
             }
+            worker = workerFor(sessionId)
           }
-
-          const previous = await readLoopState(sessionId)
-          const hadActivity = activityBySession.get(sessionId) === true
-          activityBySession.delete(sessionId)
 
           let blocks = pendingTaskBlocks(sessionId)
           let goals = activeGoalRecords(sessionId)
-          const verdictStatus = decision?.verdict ? auditVerdictStatus(decision.verdict.status) : undefined
+          let verdictStatus = decision?.verdict ? auditVerdictStatus(decision.verdict.status) : undefined
+          let reminderVerdict: AuditVerdict | undefined =
+            verdictStatus && verdictStatus !== "blocked" ? decision?.verdict : undefined
 
           if (verdictStatus === "done" && blocks.length === 0 && goals.length > 0) {
             for (const goal of goals) {
@@ -1335,45 +2009,194 @@ export default Plugin.define({
           }
 
           if (verdictStatus === "blocked" && blocks.length + goals.length > 0) {
-            await clearLoopState(sessionId)
+            await markBlockedSession(sessionId, decision?.verdict?.reason ?? undefined, decision?.verdict?.next_step ?? null)
             return
           }
 
+          // Feature: autonomous planning — active goals without an actionable checklist get decomposed into concrete tasks.
+          if (
+            blocks.length === 0 &&
+            goals.length > 0 &&
+            config.planning &&
+            auditGenerationAvailable() &&
+            config.maxPlans > 0
+          ) {
+            const planningAttempt = await runPlanningPass(sessionId)
+            if (dirtyAuditSessions.has(sessionId)) return
+            if (planningAttempt.decision) {
+              const planningSummary = applyDecisionSafely(sessionId, planningAttempt.decision)
+              await reloadSkillsAfterSummary(planningSummary)
+              recordDecisionJournal(sessionId, planningAttempt.decision, planningSummary, "planning", planningAttempt.text)
+              worker = patchWorker(sessionId, { failures: 0 })
+              blocks = pendingTaskBlocks(sessionId)
+              goals = activeGoalRecords(sessionId)
+              verdictStatus = auditVerdictStatus(planningAttempt.decision.verdict?.status)
+              reminderVerdict = planningAttempt.decision.verdict
+              if (verdictStatus === "blocked" && blocks.length + goals.length > 0) {
+                await markBlockedSession(
+                  sessionId,
+                  planningAttempt.decision.verdict?.reason ?? undefined,
+                  planningAttempt.decision.verdict?.next_step ?? null,
+                )
+                return
+              }
+            } else if (planningAttempt.attempted) {
+              worker = patchWorker(sessionId, { failures: worker.failures + 1 })
+            } else {
+              // Planner budget/availability unavailable; continue with generic synthetic reminder as before.
+            }
+          }
+
+          let previous = await readLoopState(sessionId)
+
           if (blocks.length === 0 && goals.length === 0) {
-            if (previous) await clearLoopState(sessionId)
+            const reason =
+              verdictStatus === "done"
+                ? `All tracked work completed: ${previewText(String(decision?.verdict?.reason ?? reminderVerdict?.reason ?? ""), 400)}`.trim()
+                : "No unfinished tasks or goals remain."
+            await markCompletedSession(sessionId, reason)
             return
           }
 
           const hash = hashContinuationRecords(blocks, goals)
           const state: TaskLoopState = previous ? { ...previous } : { count: 0, stalls: 0, lastHash: hash }
-          const progressed = previous === undefined || hadActivity || previous.lastHash !== hash
+          const stateAdvanced = previous === undefined || previous.lastHash !== hash
+          const meaningfulEvidence = activity.meaningfulCount > 0 || activity.evidence.length > 0
+          const legacyActivity = !config.evidenceProgress && activity.toolCalls > 0
+          const progressed = previous === undefined || stateAdvanced || meaningfulEvidence || legacyActivity
           if (previous !== undefined && !progressed) state.stalls += 1
           if (previous !== undefined && progressed) state.stalls = 0
           state.lastHash = hash
 
-          if (!config.tasks || config.maxTaskContinuations <= 0) {
-            if (previous) await clearLoopState(sessionId)
+          worker = workerFor(sessionId)
+          if (progressed) {
+            worker = patchWorker(sessionId, {
+              failures: previous === undefined ? worker.failures : 0,
+              last_progress_at: Date.now(),
+            })
+            if (activity.evidence.length > 0 && previous !== undefined && config.journal) {
+              logJournal(sessionId, "progress", `Verified meaningful tool progress (${activity.meaningfulCount} action(s))`, {
+                details: activity.evidence.slice(-6).join("\n"),
+                next_step: reminderVerdict?.next_step ? String(reminderVerdict.next_step) : undefined,
+                tags: ["tool-evidence"],
+              })
+            }
+          }
+          worker = patchWorker(sessionId, {
+            active_goal_id: goals[0]?.id ?? null,
+            active_task_id: blocks[0]?.record.id ?? null,
+            last_summary: reminderVerdict?.reason ? previewText(String(reminderVerdict.reason), 600) : worker.last_summary,
+            next_step: reminderVerdict?.next_step ? String(reminderVerdict.next_step) : worker.next_step,
+          })
+
+          const pauseReason = budgetProblem(workerFor(sessionId), Date.now())
+          if (pauseReason) {
+            await pauseForBudget(sessionId, pauseReason)
             return
           }
+
+          if (!config.tasks || config.maxTaskContinuations <= 0) {
+            if (previous) await clearLoopState(sessionId)
+            await removeHeartbeatAutomation(sessionId)
+            if (workerFor(sessionId).status === "idle") patchWorker(sessionId, { phase: "observe", next_wake_at: null })
+            return
+          }
+
+          let reflectionAdvisor: AuditVerdict | undefined
+          let shouldStopBurst = false
+          let stopMessage = ""
+          if (state.stalls >= config.maxTaskStalls || state.count >= config.maxTaskContinuations) {
+            await writeLoopState(sessionId, state)
+            const reflectionAttempt = await runReflectionPass(sessionId)
+            if (dirtyAuditSessions.has(sessionId)) return
+            if (reflectionAttempt.decision) {
+              const reflectionSummary = applyDecisionSafely(sessionId, reflectionAttempt.decision)
+              await reloadSkillsAfterSummary(reflectionSummary)
+              recordDecisionJournal(sessionId, reflectionAttempt.decision, reflectionSummary, "reflection", reflectionAttempt.text)
+              worker = patchWorker(sessionId, { failures: 0 })
+              blocks = pendingTaskBlocks(sessionId)
+              goals = activeGoalRecords(sessionId)
+              verdictStatus = auditVerdictStatus(reflectionAttempt.decision.verdict?.status)
+              reminderVerdict = reflectionAttempt.decision.verdict
+              if (verdictStatus === "blocked" && blocks.length + goals.length > 0) {
+                await markBlockedSession(
+                  sessionId,
+                  reflectionAttempt.decision.verdict?.reason ?? undefined,
+                  reflectionAttempt.decision.verdict?.next_step ?? null,
+                )
+                return
+              }
+              if (blocks.length === 0 && goals.length === 0) {
+                await markCompletedSession(
+                  sessionId,
+                  `Reflection confirmed completion: ${previewText(String(reflectionAttempt.decision.verdict?.reason ?? ""), 400)}`.trim(),
+                )
+                return
+              }
+              reflectionAdvisor =
+                verdictStatus && verdictStatus !== "blocked" ? reflectionAttempt.decision.verdict : undefined
+              state.count = 0
+              state.stalls = 0
+              state.lastHash = hashContinuationRecords(blocks, goals)
+              await writeLoopState(sessionId, state)
+              previous = { ...state }
+              const postReflectionBudget = budgetProblem(workerFor(sessionId), Date.now())
+              if (postReflectionBudget) {
+                await pauseForBudget(sessionId, postReflectionBudget)
+                return
+              }
+            } else {
+              if (reflectionAttempt.attempted) {
+                worker = patchWorker(sessionId, { failures: workerFor(sessionId).failures + 1 })
+                const failureBudget = budgetProblem(workerFor(sessionId), Date.now())
+                if (failureBudget) {
+                  await pauseForBudget(sessionId, failureBudget)
+                  return
+                }
+              }
+              shouldStopBurst = true
+              stopMessage = `count=${state.count} stalls=${state.stalls}`
+            }
+          }
+
+          if (shouldStopBurst) {
+            await writeLoopState(sessionId, state)
+            console.warn(`[stayAlive] stopped task continuation for session ${sessionId}: ${stopMessage}`)
+            await scheduleHeartbeatAfterStop(sessionId)
+            return
+          }
+
           if (state.count >= config.maxTaskContinuations || state.stalls >= config.maxTaskStalls) {
             await writeLoopState(sessionId, state)
             console.warn(
               `[stayAlive] stopped task continuation for session ${sessionId}: count=${state.count} stalls=${state.stalls}`,
             )
+            await scheduleHeartbeatAfterStop(sessionId)
             return
           }
 
           state.count += 1
           await writeLoopState(sessionId, state)
           activityBySession.delete(sessionId)
+          const effectiveVerdict = reflectionAdvisor ?? reminderVerdict
+          const effectiveStatus = effectiveVerdict ? auditVerdictStatus(effectiveVerdict.status) ?? verdictStatus : verdictStatus
+          logJournal(sessionId, "attempt", `Continuation ${state.count}/${config.maxTaskContinuations}: ${effectiveVerdict?.reason ?? "unfinished work remains"}`, {
+            details: `pending_items=${blocks.reduce((total, block) => total + block.items.length, 0)} pending_goals=${goals.length} stalls=${state.stalls}`,
+            next_step: effectiveVerdict?.next_step ? String(effectiveVerdict.next_step) : undefined,
+            tags: ["continuation"],
+          })
+          const reminderText = buildTaskReminder(
+            blocks,
+            state,
+            goals,
+            effectiveStatus && effectiveStatus !== "blocked" ? effectiveVerdict : undefined,
+            recentJournalForSession(sessionId, 10),
+          )
+          const reminderWorker = workerFor(sessionId)
+          patchWorker(sessionId, { estimated_chars: reminderWorker.estimated_chars + reminderText.length })
           await ctx.session.synthetic({
             sessionID: sessionId,
-            text: buildTaskReminder(
-              blocks,
-              state,
-              goals,
-              verdictStatus && verdictStatus !== "blocked" ? decision?.verdict : undefined,
-            ),
+            text: reminderText,
             description: "stayAlive task reminder",
             metadata: {
               source: PLUGIN_ID,
@@ -1381,7 +2204,7 @@ export default Plugin.define({
               continuation: state.count,
               pendingTasks: blocks.reduce((total, block) => total + block.items.length, 0),
               pendingGoals: goals.length,
-              auditStatus: verdictStatus ?? null,
+              auditStatus: effectiveStatus ?? null,
             },
           })
         } catch (error) {

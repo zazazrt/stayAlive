@@ -580,3 +580,57 @@ test("searchTokenGroups returns per-token-scope top groups with scope and rankin
   assert.equal(groups.some((group) => group.token === "beta" && group.scope === "project:/x"), false)
   store.close()
 })
+
+test("work journal prunes per project scope and worker state updates retain fields", () => {
+  const store = new MemoryStore(":memory:")
+  for (const project of ["project:/p", "project:/q"]) {
+    for (let i = 0; i < 5; i++) {
+      store.addJournal({
+        session_id: `${project}-ses${i}`,
+        project_scope: project,
+        kind: "attempt",
+        summary: `${project}-entry-${i}`,
+        tags: ["Stress"],
+        pruneLimit: 3,
+      })
+    }
+  }
+  const pEntries = store.listJournal({ projectScope: "project:/p", limit: 10 })
+  assert.equal(pEntries.length, 3)
+  assert.deepEqual(pEntries.map((entry) => entry.summary).sort(), ["project:/p-entry-2", "project:/p-entry-3", "project:/p-entry-4"])
+  assert.equal(store.listJournal({ projectScope: "project:/q", limit: 10 }).length, 3)
+  const filtered = store.listJournal({ projectScope: "project:/p", kind: "attempt", since: 1, limit: 2 })
+  assert.equal(filtered.length, 2)
+  assert.deepEqual(filtered[0].tags, ["stress"])
+
+  const created = store.updateWorkerState("ses_w1", {
+    project_scope: "project:/p",
+    directory: "/apps/p",
+    cycle_count: 2,
+    stall_count: 1,
+    heartbeat_count: 3,
+    reflection_count: 4,
+    plan_count: 5,
+    tool_calls: 6,
+    failures: 7,
+    applied_updates: 8,
+    estimated_chars: 9,
+    loop_hash: "hash-1",
+    automation_id: "aut_x",
+    status: "paused",
+    phase: "waiting",
+    pause_reason: "test pause",
+  })
+  assert.equal(created.cycle_count, 2)
+  assert.equal(created.automation_id, "aut_x")
+  const updated = store.updateWorkerState("ses_w1", { status: "active", pause_reason: null })
+  assert.equal(updated.project_scope, "project:/p")
+  assert.equal(updated.applied_updates, 8)
+  assert.equal(updated.loop_hash, "hash-1")
+  assert.equal(updated.automation_id, "aut_x")
+  assert.equal(updated.reflection_count, 4)
+  assert.equal(updated.status, "active")
+  assert.equal(store.getWorkerState("ses_w1")?.cycle_count, 2)
+  assert.equal(store.listWorkerStates("active", 10).length, 1)
+  store.close()
+})

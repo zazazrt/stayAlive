@@ -23,6 +23,8 @@ function harness(options: Record<string, unknown> = {}) {
     []
   const storageMap = new Map<string, unknown>()
   const skills = new Map<string, unknown>()
+  const automations = new Map<string, any>()
+  let automationSeq = 0
   const ctx: any = {
     options: { dbPath: ":memory:", ...options },
     location: { directory: "/apps/stayAlive" },
@@ -57,6 +59,22 @@ function harness(options: Record<string, unknown> = {}) {
     },
     command: {
       transform: async (cb: any) => cb({ add: (command: any) => commands.push(command) }),
+    },
+    experimental: {
+      automation: {
+        create: async (input: any) => {
+          const id = `aut_test_${++automationSeq}`
+          const info = { id, ...input }
+          automations.set(id, info)
+          return info
+        },
+        list: async () => [...automations.values()],
+        delete: async ({ automationID }: { automationID?: string }) => {
+          if (!automationID || !automations.has(automationID)) return { deleted: false }
+          automations.delete(automationID)
+          return { deleted: true }
+        },
+      },
     },
     session: {
       hook: async (name: string, fn: any) => {
@@ -96,6 +114,7 @@ function harness(options: Record<string, unknown> = {}) {
     generateQueue,
     storageMap,
     skills,
+    automations,
     tool,
   }
 }
@@ -118,6 +137,9 @@ test("plugin registers tools, command and injects memories into context", async 
       "task_set",
       "task_add",
       "task_update",
+      "work_log_add",
+      "work_log_list",
+      "work_status",
     ],
   )
   assert.equal(h.commands.length, 1)
@@ -839,4 +861,434 @@ test("task reminder truncates huge checklists instead of dumping all items", asy
   assert.ok(!text.includes("x".repeat(300)), "long item text should be previewed")
   assert.match(text, /continuation 1\/5/)
   await cleanup?.()
+})
+
+test("work journal tools persist entries and expose worker status", async () => {
+  const h = harness()
+  const cleanup = await plugin.setup(h.ctx)
+  const added = await h.tool("work_log_add").execute(
+    {
+      kind: "failure",
+      summary: "Attempt A failed because the fixture API changed",
+      details: "Expected field id but fixture now returns uuid",
+      next_step: "Switch fixture helper to uuid",
+      evidence: "npm test output: TypeError undefined id",
+      tags: ["attempt-a", "fixture"],
+    },
+    { sessionID: "ses_journal" },
+  )
+  assert.match(String(added.content), /Work journal entry #\d+ \[failure\]/)
+  await h.tool("work_log_add").execute({ kind: "handoff", summary: "Next try approach B", next_step: "Implement B" }, { sessionID: "ses_journal" })
+  const listed = await h.tool("work_log_list").execute({ kind: "failure", limit: 5 }, { sessionID: "ses_journal" })
+  assert.match(String(listed.content), /Work journal entries: 1/)
+  assert.match(String(listed.content), /Attempt A failed because the fixture API changed/)
+  assert.match(String(listed.content), /next_step=Switch fixture helper to uuid/)
+  const status = await h.tool("work_status").execute({}, { sessionID: "ses_journal" })
+  assert.match(String(status.content), /Worker state:/)
+  assert.match(String(status.content), /Budget limits:/)
+  assert.match(String(status.content), /Next try approach B/)
+  await cleanup?.()
+})
+
+test("planning decomposes an active goal into actionable checklist tasks", async () => {
+  const h = harness({ __installGenerate: true, maxTaskContinuations: 5, maxTaskStalls: 5, curate: false, audit: false })
+  const cleanup = await plugin.setup(h.ctx)
+  await h.tool("memory_save").execute(
+    {
+      kind: "goal",
+      key: "goal/build-planner",
+      title: "Add planner",
+      content: "Automatically decompose active goals into executable task checklists.",
+      scope: "project:/apps/stayAlive",
+    },
+    { sessionID: "ses_plan" },
+  )
+  h.generateQueue.push({
+    text: JSON.stringify({
+      verdict: { status: "continue", reason: "Planned goal into concrete steps", next_step: "Implement writePlanner()" },
+      task_lists: [
+        {
+          action: "upsert",
+          key: "task/planner",
+          title: "Planner implementation",
+          goal: "goal/build-planner",
+          status: "active",
+          scope: "project:/apps/stayAlive",
+          items: [
+            { text: "Implement writePlanner()", status: "pending" },
+            { text: "Add unit tests for planner output", status: "pending" },
+          ],
+        },
+      ],
+    }),
+  })
+  await h.hooks["session:experimental.idle"]?.({ sessionID: "ses_plan", background: [] })
+  assert.equal(h.generateInputs.length, 1)
+  assert.match(String(h.generateInputs[0].prompt), /stayAlive's autonomous task planner/)
+  assert.match(String(h.generateInputs[0].prompt), /goal\/build-planner/)
+  const tasks = await h.tool("task_list").execute({}, { sessionID: "ses_plan" })
+  assert.match(String(tasks.content), /Implement writePlanner\(\)/)
+  assert.match(String(tasks.content), /Add unit tests for planner output/)
+  assert.equal(h.synthetics.length, 1)
+  assert.match(String(h.synthetics[0].text), /Implement writePlanner\(\)/)
+  assert.match(String(h.synthetics[0].text), /Audit verdict: continue/)
+  const journal = await h.tool("work_log_list").execute({ kind: "plan", limit: 10 }, { sessionID: "ses_plan" })
+  assert.match(String(journal.content), /\[plan\]/)
+  assert.match(String(journal.content), /planning:/)
+  const status = await h.tool("work_status").execute({}, { sessionID: "ses_plan" })
+  assert.match(String(status.content), /plans=1/)
+  await cleanup?.()
+})
+
+test("reflection triggers after stalls and feeds the revised strategy plus journal handoff to the next continuation", async () => {
+  const h = harness({
+    __installGenerate: true,
+    maxTaskContinuations: 10,
+    maxTaskStalls: 1,
+    curate: false,
+    audit: false,
+    planning: false,
+  })
+  const cleanup = await plugin.setup(h.ctx)
+  await h.tool("task_set").execute(
+    { items: [{ text: "Original approach that stalls", status: "pending" }], key: "task/refl" },
+    { sessionID: "ses_refl" },
+  )
+  await h.hooks["session:experimental.idle"]?.({ sessionID: "ses_refl", background: [] })
+  assert.equal(h.generateInputs.length, 0)
+  assert.equal(h.synthetics.length, 1)
+  assert.match(String(h.synthetics[0].text), /continuation 1\/10/)
+
+  h.generateQueue.push({
+    text: JSON.stringify({
+      verdict: { status: "continue", reason: "Switch to approach B because A lacks fixtures", next_step: "Rewrite task using approach B" },
+      task_updates: [
+        { list_key: "task/refl", index: 0, status: "in_progress", text: "Rewrite task using approach B" },
+      ],
+    }),
+  })
+  await h.hooks["session:experimental.idle"]?.({ sessionID: "ses_refl", background: [] })
+  assert.equal(h.generateInputs.length, 1)
+  const reflectionPrompt = String(h.generateInputs[0].prompt)
+  assert.match(reflectionPrompt, /stayAlive's autonomous reflection and replanning agent/)
+  assert.match(reflectionPrompt, /gone 1 idle round/)
+  assert.match(reflectionPrompt, /Original approach that stalls/)
+  assert.match(reflectionPrompt, /Recent work journal/)
+  assert.match(reflectionPrompt, /Continuation 1\/10/)
+  assert.equal(h.synthetics.length, 2)
+  const reminder = String(h.synthetics[1].text)
+  assert.match(reminder, /Audit verdict: continue — Switch to approach B/)
+  assert.match(reminder, /Next step: Rewrite task using approach B/)
+  assert.match(reminder, /Rewrite task using approach B/)
+  assert.match(reminder, /Recent work journal \/ handoff notes/)
+  assert.match(reminder, /reflection:/)
+  assert.match(String(h.synthetics[1].metadata?.auditStatus), /continue/)
+  const tasks = await h.tool("task_list").execute({}, { sessionID: "ses_refl" })
+  assert.match(String(tasks.content), /Rewrite task using approach B/)
+  const status = await h.tool("work_status").execute({}, { sessionID: "ses_refl" })
+  assert.match(String(status.content), /reflections=1/)
+  await cleanup?.()
+})
+
+test("progress evidence ignores read-only commands but counts meaningful changes", async () => {
+  const hReadOnly = harness({
+    tasks: true,
+    maxTaskContinuations: 5,
+    maxTaskStalls: 1,
+    curate: false,
+    audit: false,
+    reflection: false,
+  })
+  const cleanupRead = await plugin.setup(hReadOnly.ctx)
+  await hReadOnly.tool("task_set").execute(
+    { items: [{ text: "Read-only stall task", status: "pending" }], key: "task/readonly" },
+    { sessionID: "ses_readonly" },
+  )
+  await hReadOnly.hooks["session:experimental.idle"]?.({ sessionID: "ses_readonly", background: [] })
+  assert.equal(hReadOnly.synthetics.length, 1)
+  await hReadOnly.hooks["tool:execute.after"]?.({ tool: "bash", status: "completed", sessionID: "ses_readonly", input: { command: "ls -la" } })
+  await hReadOnly.hooks["session:experimental.idle"]?.({ sessionID: "ses_readonly", background: [] })
+  assert.equal(hReadOnly.synthetics.length, 1, "read-only ls must not count as progress")
+  const journRead = await hReadOnly.tool("work_log_list").execute({ kind: "progress", limit: 5 }, { sessionID: "ses_readonly" })
+  assert.doesNotMatch(String(journRead.content), /Verified meaningful tool progress/)
+  await cleanupRead?.()
+
+  const hMeaningful = harness({
+    tasks: true,
+    maxTaskContinuations: 5,
+    maxTaskStalls: 1,
+    curate: false,
+    audit: false,
+    reflection: false,
+  })
+  const cleanupMean = await plugin.setup(hMeaningful.ctx)
+  await hMeaningful.tool("task_set").execute(
+    { items: [{ text: "Meaningful progress task", status: "pending" }], key: "task/meaningful" },
+    { sessionID: "ses_meaningful" },
+  )
+  await hMeaningful.hooks["session:experimental.idle"]?.({ sessionID: "ses_meaningful", background: [] })
+  await hMeaningful.hooks["tool:execute.after"]?.({ tool: "bash", status: "completed", sessionID: "ses_meaningful", input: { command: "npm test" } })
+  await hMeaningful.hooks["session:experimental.idle"]?.({ sessionID: "ses_meaningful", background: [] })
+  assert.equal(hMeaningful.synthetics.length, 2, "meaningful test command resets stall counter and continues")
+  assert.equal(hMeaningful.synthetics[1].metadata?.continuation, 2)
+  assert.match(String(hMeaningful.synthetics[1].text), /continuation 2\/5/)
+  assert.match(String(hMeaningful.synthetics[1].text), /Recent work journal \/ handoff notes/)
+  assert.match(String(hMeaningful.synthetics[1].text), /Verified meaningful tool progress/)
+  const journMean = await hMeaningful.tool("work_log_list").execute({ kind: "progress", limit: 5 }, { sessionID: "ses_meaningful" })
+  assert.match(String(journMean.content), /Verified meaningful tool progress/)
+  assert.match(String(journMean.content), /npm test/)
+  const status = await hMeaningful.tool("work_status").execute({}, { sessionID: "ses_meaningful" })
+  assert.match(String(status.content), /tool_calls=1/)
+  await cleanupMean?.()
+})
+
+test("consecutive audit generation failures hit the budget and pause instead of looping", async () => {
+  const h = harness({
+    __installGenerate: true,
+    maxConsecutiveFailures: 1,
+    maxTaskContinuations: 5,
+    maxTaskStalls: 5,
+    curate: false,
+    audit: true,
+    reflection: false,
+  })
+  const cleanup = await plugin.setup(h.ctx)
+  await h.tool("task_set").execute(
+    { items: [{ text: "Audit budget pending task", status: "pending" }], key: "task/budget" },
+    { sessionID: "ses_budget" },
+  )
+  h.generateQueue.push(async () => undefined as any)
+  await h.hooks["session:experimental.idle"]?.({ sessionID: "ses_budget", background: [] })
+  assert.equal(h.generateInputs.length, 1)
+  assert.equal(h.synthetics.length, 0, "worker pauses instead of synthetic-looping after failure budget")
+  const status = await h.tool("work_status").execute({}, { sessionID: "ses_budget" })
+  assert.match(String(status.content), /status: paused/)
+  assert.match(String(status.content), /consecutive failure budget exhausted/)
+  const journal = await h.tool("work_log_list").execute({ kind: "budget", limit: 5 }, { sessionID: "ses_budget" }).catch(() => ({ content: "" }))
+  assert.match(String(journal.content), /budget/)
+  assert.equal(h.automations.size, 0)
+  await cleanup?.()
+})
+
+test("heartbeat automation survives idle stop, resumes on wakeup prompt and is removed when work completes", async () => {
+  const h = harness({ maxTaskContinuations: 1, maxTaskStalls: 5, curate: false, audit: false })
+  const cleanup = await plugin.setup(h.ctx)
+  const createdHb = await h.tool("task_set").execute(
+    { items: [{ text: "Heartbeat pending task", status: "pending" }], key: "task/heartbeat" },
+    { sessionID: "ses_hb" },
+  )
+  const hbMemoryId = Number(createdHb.metadata?.id)
+  await h.hooks["session:experimental.idle"]?.({ sessionID: "ses_hb", background: [] })
+  assert.equal(h.synthetics.length, 1)
+  await h.hooks["session:experimental.idle"]?.({ sessionID: "ses_hb", background: [] })
+  assert.equal(h.synthetics.length, 1)
+  assert.equal(h.automations.size, 1)
+  const automation = [...h.automations.values()][0]
+  assert.equal(automation.sessionID, "ses_hb")
+  assert.equal(automation.trigger.type, "every")
+  assert.match(String(automation.trigger.every), /minute/)
+  assert.match(String(automation.action.prompt), /=== stayAlive heartbeat ===/)
+  assert.match(String(automation.action.prompt), /Heartbeat pending task/)
+  assert.match(String(automation.action.prompt), /Recent work journal/)
+  let status = await h.tool("work_status").execute({}, { sessionID: "ses_hb" })
+  assert.match(String(status.content), /status: idle phase=waiting/)
+  assert.match(String(status.content), /aut_test_1/)
+
+  await h.hooks["session:prompt"]?.({
+    sessionID: "ses_hb",
+    prompt: { prompt: { text: `${automation.action.prompt}\n` } },
+  })
+  assert.equal(h.automations.size, 0, "heartbeat wakeup consumes the old automation while work runs")
+  status = await h.tool("work_status").execute({}, { sessionID: "ses_hb" })
+  assert.match(String(status.content), /status: active/)
+  assert.match(String(status.content), /heartbeats=1/)
+  assert.match(String(status.content), /Heartbeat wakeup #1/)
+  await h.hooks["session:experimental.idle"]?.({ sessionID: "ses_hb", background: [] })
+  assert.equal(h.synthetics.length, 2, "heartbeat wakeup resumes continuation loop with fresh cycle")
+  await h.hooks["session:experimental.idle"]?.({ sessionID: "ses_hb", background: [] })
+  assert.equal(h.automations.size, 1)
+  const refreshed = [...h.automations.values()][0]
+  assert.notEqual(refreshed.id, automation.id, "next stop creates a fresh automation with updated state")
+  assert.match(String(refreshed.action.prompt), /Heartbeat #2/)
+  assert.match(String(refreshed.action.prompt), /Heartbeat wakeup #1/)
+  assert.match(String(refreshed.action.prompt), /Continuation 1\/1/)
+  await h.hooks["session:prompt"]?.({ sessionID: "ses_hb", prompt: { prompt: { text: `${refreshed.action.prompt}\n` } } })
+  assert.equal(h.automations.size, 0)
+  status = await h.tool("work_status").execute({}, { sessionID: "ses_hb" })
+  assert.match(String(status.content), /heartbeats=2/)
+  await h.tool("task_update").execute({ memory_id: hbMemoryId, index: 0, status: "completed" }, { sessionID: "ses_hb" })
+  await h.hooks["session:experimental.idle"]?.({ sessionID: "ses_hb", background: [] })
+  assert.equal(h.automations.size, 0, "completed work deletes heartbeat automation")
+  status = await h.tool("work_status").execute({}, { sessionID: "ses_hb" })
+  assert.match(String(status.content), /status: completed/)
+  await cleanup?.()
+})
+
+test("worker loop state persists in SQLite and resumes cycle count after plugin restart", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const dir = mkdtempSync(join(tmpdir(), "stayalive-worker-"))
+  const dbPath = join(dir, "memory.db")
+  try {
+    const h1 = harness({ dbPath, maxTaskContinuations: 5, maxTaskStalls: 5, curate: false, audit: false })
+    const cleanup1 = await plugin.setup(h1.ctx)
+    await h1.tool("task_set").execute(
+      { items: [{ text: "Persistent recovery task", status: "pending" }], key: "task/persist" },
+      { sessionID: "ses_persist" },
+    )
+    await h1.hooks["session:experimental.idle"]?.({ sessionID: "ses_persist", background: [] })
+    assert.equal(h1.synthetics.length, 1)
+    assert.equal(h1.synthetics[0].metadata?.continuation, 1)
+    await cleanup1?.()
+
+    const h2 = harness({ dbPath, maxTaskContinuations: 5, maxTaskStalls: 5, curate: false, audit: false })
+    const cleanup2 = await plugin.setup(h2.ctx)
+    assert.equal(h2.storageMap.size, 0, "simulated restart has fresh plugin storage")
+    await h2.hooks["session:experimental.idle"]?.({ sessionID: "ses_persist", background: [] })
+    assert.equal(h2.synthetics.length, 1)
+    assert.equal(h2.synthetics[0].metadata?.continuation, 2, "cycle count restored from SQLite worker_state")
+    assert.match(String(h2.synthetics[0].text), /continuation 2\/5/)
+    const status = await h2.tool("work_status").execute({}, { sessionID: "ses_persist" })
+    assert.match(String(status.content), /cycles=2/)
+    await cleanup2?.()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("reflection blocked verdict stops the loop, records blocker and clears automation", async () => {
+  const h = harness({
+    __installGenerate: true,
+    maxTaskContinuations: 10,
+    maxTaskStalls: 1,
+    curate: false,
+    audit: false,
+    planning: false,
+  })
+  const cleanup = await plugin.setup(h.ctx)
+  await h.tool("task_set").execute(
+    { items: [{ text: "Needs credential task", status: "pending" }], key: "task/blocked-refl" },
+    { sessionID: "ses_refl_block" },
+  )
+  await h.hooks["session:experimental.idle"]?.({ sessionID: "ses_refl_block", background: [] })
+  assert.equal(h.synthetics.length, 1)
+  h.generateQueue.push({
+    text: JSON.stringify({
+      verdict: { status: "blocked", reason: "Needs API credential from user", next_step: "Ask user for token" },
+    }),
+  })
+  await h.hooks["session:experimental.idle"]?.({ sessionID: "ses_refl_block", background: [] })
+  assert.equal(h.generateInputs.length, 1)
+  assert.match(String(h.generateInputs[0].prompt), /autonomous reflection and replanning agent/)
+  assert.equal(h.synthetics.length, 1, "blocked reflection must not schedule another synthetic reminder")
+  const status = await h.tool("work_status").execute({}, { sessionID: "ses_refl_block" })
+  assert.match(String(status.content), /status: blocked/)
+  assert.match(String(status.content), /blocker=Needs API credential from user/)
+  assert.match(String(status.content), /Next step: Ask user for token/)
+  const journal = await h.tool("work_log_list").execute({ kind: "blocker", limit: 5 }, { sessionID: "ses_refl_block" })
+  assert.match(String(journal.content), /reflection:/)
+  assert.equal(h.automations.size, 0)
+  await cleanup?.()
+})
+
+test("run-time, heartbeat and estimated-context budgets pause the worker with explicit reasons", async () => {
+  const realNow = Date.now
+  const hTime = harness({
+    maxRunMs: 60000,
+    maxTaskContinuations: 5,
+    maxTaskStalls: 5,
+    curate: false,
+    audit: false,
+    reflection: false,
+  })
+  const cleanupTime = await plugin.setup(hTime.ctx)
+  await hTime.tool("task_set").execute(
+    { items: [{ text: "Time budget task", status: "pending" }], key: "task/time-budget" },
+    { sessionID: "ses_time_budget" },
+  )
+  try {
+    const shifted = realNow() - 120000
+    Date.now = () => shifted
+    await hTime.hooks["session:prompt"]?.({ sessionID: "ses_time_budget", prompt: { text: "start work" } })
+  } finally {
+    Date.now = realNow
+  }
+  await hTime.hooks["session:experimental.idle"]?.({ sessionID: "ses_time_budget", background: [] })
+  assert.equal(hTime.synthetics.length, 0)
+  let status = await hTime.tool("work_status").execute({}, { sessionID: "ses_time_budget" })
+  assert.match(String(status.content), /status: paused/)
+  assert.match(String(status.content), /pause=time budget exceeded/)
+  await cleanupTime?.()
+
+  const hChars = harness({
+    maxEstimatedChars: 100000,
+    maxTaskContinuations: 5,
+    maxTaskStalls: 5,
+    curate: false,
+    audit: false,
+    reflection: false,
+  })
+  const cleanupChars = await plugin.setup(hChars.ctx)
+  await hChars.tool("task_set").execute(
+    { items: [{ text: "Context budget task", status: "pending" }], key: "task/chars-budget" },
+    { sessionID: "ses_chars_budget" },
+  )
+  await hChars.hooks["session:prompt"]?.({ sessionID: "ses_chars_budget", prompt: { text: "x".repeat(100100) } })
+  await hChars.hooks["session:experimental.idle"]?.({ sessionID: "ses_chars_budget", background: [] })
+  assert.equal(hChars.synthetics.length, 0)
+  status = await hChars.tool("work_status").execute({}, { sessionID: "ses_chars_budget" })
+  assert.match(String(status.content), /status: paused/)
+  assert.match(String(status.content), /pause=estimated context budget exhausted/)
+  await cleanupChars?.()
+
+  const hHb = harness({
+    maxHeartbeats: 1,
+    maxTaskContinuations: 5,
+    maxTaskStalls: 5,
+    curate: false,
+    audit: false,
+    reflection: false,
+  })
+  const cleanupHb = await plugin.setup(hHb.ctx)
+  await hHb.tool("task_set").execute(
+    { items: [{ text: "Heartbeat budget task", status: "pending" }], key: "task/hb-budget" },
+    { sessionID: "ses_hb_budget" },
+  )
+  await hHb.hooks["session:prompt"]?.({ sessionID: "ses_hb_budget", prompt: { text: "=== stayAlive heartbeat ===\nwake" } })
+  await hHb.hooks["session:experimental.idle"]?.({ sessionID: "ses_hb_budget", background: [] })
+  assert.equal(hHb.synthetics.length, 0)
+  status = await hHb.tool("work_status").execute({}, { sessionID: "ses_hb_budget" })
+  assert.match(String(status.content), /status: paused/)
+  assert.match(String(status.content), /pause=heartbeat budget exhausted/)
+  await cleanupHb?.()
+})
+
+test("work journal entries survive restart with the persisted worker state", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const dir = mkdtempSync(join(tmpdir(), "stayalive-journal-"))
+  const dbPath = join(dir, "memory.db")
+  try {
+    const h1 = harness({ dbPath, maxTaskContinuations: 5, maxTaskStalls: 5, curate: false, audit: false })
+    const cleanup1 = await plugin.setup(h1.ctx)
+    await h1.tool("task_set").execute(
+      { items: [{ text: "Journal persistence task", status: "pending" }], key: "task/journal-persist" },
+      { sessionID: "ses_jpersist" },
+    )
+    await h1.hooks["session:experimental.idle"]?.({ sessionID: "ses_jpersist", background: [] })
+    await cleanup1?.()
+
+    const h2 = harness({ dbPath, maxTaskContinuations: 5, maxTaskStalls: 5, curate: false, audit: false })
+    const cleanup2 = await plugin.setup(h2.ctx)
+    const journal = await h2.tool("work_log_list").execute({ limit: 20 }, { sessionID: "ses_jpersist" })
+    assert.match(String(journal.content), /Continuation 1\/5/)
+    await h2.hooks["session:experimental.idle"]?.({ sessionID: "ses_jpersist", background: [] })
+    assert.equal(h2.synthetics.length, 1)
+    assert.match(String(h2.synthetics[0].text), /Continuation 1\/5/)
+    await cleanup2?.()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

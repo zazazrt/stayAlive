@@ -586,6 +586,60 @@ CREATE INDEX IF NOT EXISTS idx_tasklists_scope ON task_lists(scope);
 CREATE INDEX IF NOT EXISTS idx_tasklists_status ON task_lists(status);
 CREATE INDEX IF NOT EXISTS idx_taskitems_list ON task_items(list_id, position);`
 
+const CREATE_WORKER_SCHEMA = `
+CREATE TABLE IF NOT EXISTS work_journal (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT,
+  project_scope TEXT,
+  goal_id INTEGER,
+  task_id INTEGER,
+  kind TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  details TEXT,
+  next_step TEXT,
+  evidence TEXT,
+  tags TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_journal_session ON work_journal(session_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_journal_project ON work_journal(project_scope, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS worker_state (
+  session_id TEXT PRIMARY KEY,
+  project_scope TEXT NOT NULL DEFAULT '',
+  directory TEXT,
+  status TEXT NOT NULL DEFAULT 'active',
+  phase TEXT NOT NULL DEFAULT 'observe',
+  active_goal_id INTEGER,
+  active_task_id INTEGER,
+  cycle_count INTEGER NOT NULL DEFAULT 0,
+  stall_count INTEGER NOT NULL DEFAULT 0,
+  heartbeat_count INTEGER NOT NULL DEFAULT 0,
+  reflection_count INTEGER NOT NULL DEFAULT 0,
+  plan_count INTEGER NOT NULL DEFAULT 0,
+  tool_calls INTEGER NOT NULL DEFAULT 0,
+  failures INTEGER NOT NULL DEFAULT 0,
+  applied_updates INTEGER NOT NULL DEFAULT 0,
+  estimated_chars INTEGER NOT NULL DEFAULT 0,
+  loop_hash TEXT,
+  last_progress_at INTEGER,
+  last_wake_at INTEGER,
+  next_wake_at INTEGER,
+  lease_until INTEGER,
+  automation_id TEXT,
+  last_error TEXT,
+  last_summary TEXT,
+  next_step TEXT,
+  blocker_reason TEXT,
+  pause_reason TEXT,
+  started_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_worker_status ON worker_state(status);
+CREATE INDEX IF NOT EXISTS idx_worker_project ON worker_state(project_scope);`
+
 const TABLE_SELECT: Record<MemoryKind, string> = {
   requirement: "SELECT *, priority AS importance FROM requirements",
   preference: "SELECT *, strength AS importance FROM preferences",
@@ -647,6 +701,83 @@ export interface TokenSearchGroup {
   readonly records: readonly MemoryRecord[]
 }
 
+export interface WorkJournalEntry {
+  readonly id: number
+  readonly session_id: string | null
+  readonly project_scope: string | null
+  readonly goal_id: number | null
+  readonly task_id: number | null
+  readonly kind: string
+  readonly summary: string
+  readonly details: string | null
+  readonly next_step: string | null
+  readonly evidence: string | null
+  readonly tags: string[]
+  readonly created_at: number
+}
+
+export interface WorkJournalInput {
+  readonly session_id?: string | null
+  readonly project_scope?: string | null
+  readonly goal_id?: number | null
+  readonly task_id?: number | null
+  readonly kind: string
+  readonly summary: string
+  readonly details?: string | null
+  readonly next_step?: string | null
+  readonly evidence?: string | null
+  readonly tags?: readonly string[]
+  readonly created_at?: number
+  readonly pruneLimit?: number
+}
+
+export interface WorkJournalQuery {
+  readonly sessionId?: string | null
+  readonly projectScope?: string | null
+  readonly kind?: string | null
+  readonly goalId?: number | null
+  readonly taskId?: number | null
+  readonly since?: number | null
+  readonly limit?: number
+}
+
+export type WorkerStatus = "active" | "idle" | "waiting_user" | "blocked" | "paused" | "completed"
+export type WorkerPhase = "observe" | "plan" | "execute" | "verify" | "replan" | "waiting"
+
+export interface WorkerState {
+  readonly session_id: string
+  readonly project_scope: string
+  readonly directory: string | null
+  readonly status: WorkerStatus
+  readonly phase: WorkerPhase
+  readonly active_goal_id: number | null
+  readonly active_task_id: number | null
+  readonly cycle_count: number
+  readonly stall_count: number
+  readonly heartbeat_count: number
+  readonly reflection_count: number
+  readonly plan_count: number
+  readonly tool_calls: number
+  readonly failures: number
+  readonly applied_updates: number
+  readonly estimated_chars: number
+  readonly loop_hash: string | null
+  readonly last_progress_at: number | null
+  readonly last_wake_at: number | null
+  readonly next_wake_at: number | null
+  readonly lease_until: number | null
+  readonly automation_id: string | null
+  readonly last_error: string | null
+  readonly last_summary: string | null
+  readonly next_step: string | null
+  readonly blocker_reason: string | null
+  readonly pause_reason: string | null
+  readonly started_at: number
+  readonly updated_at: number
+}
+
+export type WorkerStatePatch = Partial<Omit<WorkerState, "session_id">>
+
 export class MemoryStore {
   readonly path: string
   private db: SqliteDatabase | undefined
@@ -678,6 +809,7 @@ export class MemoryStore {
         db.exec(CREATE_CORE_SCHEMA)
         this.migrateLegacy(db)
         db.exec(CREATE_READS_SCHEMA)
+        db.exec(CREATE_WORKER_SCHEMA)
         const current = db.prepare("SELECT value FROM meta WHERE key = ?").get("schema_version")
         const version = current ? Number(String(current.value ?? "0")) : 0
         if (!current || version < SCHEMA_VERSION) {
@@ -1799,6 +1931,254 @@ export class MemoryStore {
 
   pinnedRecords(): MemoryRecord[] {
     return this.list({ pinned: true, limit: 200 })
+  }
+
+  private rowToJournal(row: Record<string, unknown>): WorkJournalEntry {
+    return {
+      id: Number(row.id),
+      session_id: asStringOrNull(row.session_id),
+      project_scope: asStringOrNull(row.project_scope),
+      goal_id: row.goal_id === null || row.goal_id === undefined ? null : Number(row.goal_id),
+      task_id: row.task_id === null || row.task_id === undefined ? null : Number(row.task_id),
+      kind: String(row.kind ?? "note"),
+      summary: String(row.summary ?? ""),
+      details: asStringOrNull(row.details),
+      next_step: asStringOrNull(row.next_step),
+      evidence: asStringOrNull(row.evidence),
+      tags: parseTags(row.tags),
+      created_at: Number(row.created_at ?? 0),
+    }
+  }
+
+  addJournal(input: WorkJournalInput): WorkJournalEntry {
+    const db = this.connection()
+    const createdAt = input.created_at ?? Date.now()
+    const tags = normalizeTags(input.tags)
+    const result = this.execute(
+      db,
+      "INSERT INTO work_journal(session_id,project_scope,goal_id,task_id,kind,summary,details,next_step,evidence,tags,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+      input.session_id ?? null,
+      input.project_scope ?? null,
+      input.goal_id ?? null,
+      input.task_id ?? null,
+      input.kind.trim().slice(0, 64),
+      input.summary.trim().slice(0, 2000),
+      input.details !== undefined && input.details !== null ? String(input.details).slice(0, 20000) : null,
+      input.next_step !== undefined && input.next_step !== null ? String(input.next_step).slice(0, 2000) : null,
+      input.evidence !== undefined && input.evidence !== null ? String(input.evidence).slice(0, 4000) : null,
+      JSON.stringify(tags),
+      createdAt,
+    )
+    const id = Number(result.lastInsertRowid ?? 0)
+    const pruneLimit = input.pruneLimit ?? 0
+    if (pruneLimit > 0) {
+      if (input.project_scope !== undefined && input.project_scope !== null) {
+        this.execute(
+          db,
+          "DELETE FROM work_journal WHERE project_scope IS ? AND id NOT IN (SELECT id FROM work_journal WHERE project_scope IS ? ORDER BY id DESC LIMIT ?)",
+          input.project_scope,
+          input.project_scope,
+          Math.max(1, Math.floor(pruneLimit)),
+        )
+      } else if (input.session_id !== undefined && input.session_id !== null) {
+        this.execute(
+          db,
+          "DELETE FROM work_journal WHERE project_scope IS NULL AND session_id IS ? AND id NOT IN (SELECT id FROM work_journal WHERE project_scope IS NULL AND session_id IS ? ORDER BY id DESC LIMIT ?)",
+          input.session_id,
+          input.session_id,
+          Math.max(1, Math.floor(pruneLimit)),
+        )
+      }
+    }
+    const row = this.queryGet(db, "SELECT * FROM work_journal WHERE id = ?", id)
+    return row ? this.rowToJournal(row) : {
+      id,
+      session_id: input.session_id ?? null,
+      project_scope: input.project_scope ?? null,
+      goal_id: input.goal_id ?? null,
+      task_id: input.task_id ?? null,
+      kind: input.kind,
+      summary: input.summary,
+      details: input.details ?? null,
+      next_step: input.next_step ?? null,
+      evidence: input.evidence ?? null,
+      tags,
+      created_at: createdAt,
+    }
+  }
+
+  listJournal(query: WorkJournalQuery = {}): WorkJournalEntry[] {
+    const db = this.connection()
+    const clauses: string[] = []
+    const params: unknown[] = []
+    if (query.sessionId !== undefined) {
+      clauses.push("session_id IS ?")
+      params.push(query.sessionId)
+    }
+    if (query.projectScope !== undefined) {
+      clauses.push("project_scope IS ?")
+      params.push(query.projectScope)
+    }
+    if (query.kind !== undefined && query.kind !== null && query.kind.trim() !== "") {
+      clauses.push("kind = ?")
+      params.push(query.kind.trim().toLowerCase())
+    }
+    if (query.goalId !== undefined && query.goalId !== null) {
+      clauses.push("goal_id = ?")
+      params.push(query.goalId)
+    }
+    if (query.taskId !== undefined && query.taskId !== null) {
+      clauses.push("task_id = ?")
+      params.push(query.taskId)
+    }
+    if (query.since !== undefined && query.since !== null) {
+      clauses.push("created_at >= ?")
+      params.push(query.since)
+    }
+    const where = clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : ""
+    const limit = Math.max(1, Math.min(500, Math.floor(query.limit ?? 50)))
+    const rows = this.queryAll(db, `SELECT * FROM work_journal${where} ORDER BY id DESC LIMIT ?`, ...params, limit)
+    return rows.map((row) => this.rowToJournal(row))
+  }
+
+  private rowToWorkerState(row: Record<string, unknown>): WorkerState {
+    const numOrNull = (value: unknown): number | null => {
+      if (value === null || value === undefined) return null
+      const n = asNumber(value)
+      return n === undefined ? null : n
+    }
+    return {
+      session_id: String(row.session_id ?? ""),
+      project_scope: typeof row.project_scope === "string" ? row.project_scope : "",
+      directory: asStringOrNull(row.directory),
+      status: String(row.status ?? "active") as WorkerStatus,
+      phase: String(row.phase ?? "observe") as WorkerPhase,
+      active_goal_id: numOrNull(row.active_goal_id),
+      active_task_id: numOrNull(row.active_task_id),
+      cycle_count: Math.max(0, Math.round(numOrNull(row.cycle_count) ?? 0)),
+      stall_count: Math.max(0, Math.round(numOrNull(row.stall_count) ?? 0)),
+      heartbeat_count: Math.max(0, Math.round(numOrNull(row.heartbeat_count) ?? 0)),
+      reflection_count: Math.max(0, Math.round(numOrNull(row.reflection_count) ?? 0)),
+      plan_count: Math.max(0, Math.round(numOrNull(row.plan_count) ?? 0)),
+      tool_calls: Math.max(0, Math.round(numOrNull(row.tool_calls) ?? 0)),
+      failures: Math.max(0, Math.round(numOrNull(row.failures) ?? 0)),
+      applied_updates: Math.max(0, Math.round(numOrNull(row.applied_updates) ?? 0)),
+      estimated_chars: Math.max(0, Math.round(numOrNull(row.estimated_chars) ?? 0)),
+      loop_hash: asStringOrNull(row.loop_hash),
+      last_progress_at: numOrNull(row.last_progress_at),
+      last_wake_at: numOrNull(row.last_wake_at),
+      next_wake_at: numOrNull(row.next_wake_at),
+      lease_until: numOrNull(row.lease_until),
+      automation_id: asStringOrNull(row.automation_id),
+      last_error: asStringOrNull(row.last_error),
+      last_summary: asStringOrNull(row.last_summary),
+      next_step: asStringOrNull(row.next_step),
+      blocker_reason: asStringOrNull(row.blocker_reason),
+      pause_reason: asStringOrNull(row.pause_reason),
+      started_at: numOrNull(row.started_at) ?? Date.now(),
+      updated_at: numOrNull(row.updated_at) ?? Date.now(),
+    }
+  }
+
+  getWorkerState(sessionId: string): WorkerState | undefined {
+    const db = this.connection()
+    const row = this.queryGet(db, "SELECT * FROM worker_state WHERE session_id = ?", sessionId)
+    return row ? this.rowToWorkerState(row) : undefined
+  }
+
+  updateWorkerState(sessionId: string, patch: WorkerStatePatch): WorkerState {
+    const db = this.connection()
+    const existing = this.getWorkerState(sessionId)
+    const now = Date.now()
+    const base: WorkerState = existing ?? {
+      session_id: sessionId,
+      project_scope: patch.project_scope ?? "",
+      directory: patch.directory ?? null,
+      status: "active",
+      phase: "observe",
+      active_goal_id: null,
+      active_task_id: null,
+      cycle_count: 0,
+      stall_count: 0,
+      heartbeat_count: 0,
+      reflection_count: 0,
+      plan_count: 0,
+      tool_calls: 0,
+      failures: 0,
+      applied_updates: 0,
+      estimated_chars: 0,
+      loop_hash: null,
+      last_progress_at: null,
+      last_wake_at: null,
+      next_wake_at: null,
+      lease_until: null,
+      automation_id: null,
+      last_error: null,
+      last_summary: null,
+      next_step: null,
+      blocker_reason: null,
+      pause_reason: null,
+      started_at: now,
+      updated_at: now,
+    }
+    const next: WorkerState = { ...base, ...patch, session_id: sessionId, updated_at: now }
+    this.execute(
+      db,
+      `INSERT INTO worker_state(
+        session_id,project_scope,directory,status,phase,active_goal_id,active_task_id,
+        cycle_count,stall_count,heartbeat_count,reflection_count,plan_count,tool_calls,failures,applied_updates,estimated_chars,
+        loop_hash,last_progress_at,last_wake_at,next_wake_at,lease_until,automation_id,
+        last_error,last_summary,next_step,blocker_reason,pause_reason,started_at,updated_at
+      ) VALUES(${new Array(29).fill("?").join(",")})
+      ON CONFLICT(session_id) DO UPDATE SET
+        project_scope=excluded.project_scope,directory=excluded.directory,status=excluded.status,phase=excluded.phase,
+        active_goal_id=excluded.active_goal_id,active_task_id=excluded.active_task_id,
+        cycle_count=excluded.cycle_count,stall_count=excluded.stall_count,heartbeat_count=excluded.heartbeat_count,
+        reflection_count=excluded.reflection_count,plan_count=excluded.plan_count,tool_calls=excluded.tool_calls,
+        failures=excluded.failures,applied_updates=excluded.applied_updates,estimated_chars=excluded.estimated_chars,loop_hash=excluded.loop_hash,
+        last_progress_at=excluded.last_progress_at,last_wake_at=excluded.last_wake_at,next_wake_at=excluded.next_wake_at,
+        lease_until=excluded.lease_until,automation_id=excluded.automation_id,last_error=excluded.last_error,
+        last_summary=excluded.last_summary,next_step=excluded.next_step,blocker_reason=excluded.blocker_reason,
+        pause_reason=excluded.pause_reason,started_at=excluded.started_at,updated_at=excluded.updated_at`,
+      next.session_id,
+      next.project_scope,
+      next.directory,
+      next.status,
+      next.phase,
+      next.active_goal_id,
+      next.active_task_id,
+      next.cycle_count,
+      next.stall_count,
+      next.heartbeat_count,
+      next.reflection_count,
+      next.plan_count,
+      next.tool_calls,
+      next.failures,
+      next.applied_updates,
+      next.estimated_chars,
+      next.loop_hash,
+      next.last_progress_at,
+      next.last_wake_at,
+      next.next_wake_at,
+      next.lease_until,
+      next.automation_id,
+      next.last_error,
+      next.last_summary,
+      next.next_step,
+      next.blocker_reason,
+      next.pause_reason,
+      next.started_at,
+      next.updated_at,
+    )
+    return next
+  }
+
+  listWorkerStates(status?: WorkerStatus, limit = 100): WorkerState[] {
+    const db = this.connection()
+    const rows = status
+      ? this.queryAll(db, "SELECT * FROM worker_state WHERE status = ? ORDER BY updated_at DESC LIMIT ?", status, Math.max(1, Math.min(500, Math.floor(limit))))
+      : this.queryAll(db, "SELECT * FROM worker_state ORDER BY updated_at DESC LIMIT ?", Math.max(1, Math.min(500, Math.floor(limit))))
+    return rows.map((row) => this.rowToWorkerState(row))
   }
 
   stats(): {
