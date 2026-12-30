@@ -739,6 +739,7 @@ export interface WorkJournalQuery {
   readonly goalId?: number | null
   readonly taskId?: number | null
   readonly since?: number | null
+  readonly query?: string | null
   readonly limit?: number
 }
 
@@ -2075,10 +2076,32 @@ export class MemoryStore {
       clauses.push("created_at >= ?")
       params.push(query.since)
     }
+    const rawQueryText = query.query?.trim()
+    let unicodeFilterText: string | undefined
+    if (rawQueryText) {
+      if (needsUnicodeCaseFold(rawQueryText)) {
+        unicodeFilterText = rawQueryText.toLowerCase()
+      } else {
+        const pattern = `%${escapeLikePattern(rawQueryText)}%`
+        clauses.push(
+          "(summary LIKE ? ESCAPE '\\' OR details LIKE ? ESCAPE '\\' OR next_step LIKE ? ESCAPE '\\' OR evidence LIKE ? ESCAPE '\\')",
+        )
+        params.push(pattern, pattern, pattern, pattern)
+      }
+    }
     const where = clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : ""
     const limit = Math.max(1, Math.min(500, Math.floor(query.limit ?? 50)))
     const rows = this.queryAll(db, `SELECT * FROM work_journal${where} ORDER BY id DESC LIMIT ?`, ...params, limit)
-    return rows.map((row) => this.rowToJournal(row))
+    let entries = rows.map((row) => this.rowToJournal(row))
+    if (unicodeFilterText) {
+      entries = entries.filter((entry) =>
+        [entry.summary, entry.details ?? "", entry.next_step ?? "", entry.evidence ?? ""]
+          .join("\n")
+          .toLowerCase()
+          .includes(unicodeFilterText),
+      )
+    }
+    return entries
   }
 
   private rowToWorkerState(row: Record<string, unknown>): WorkerState {

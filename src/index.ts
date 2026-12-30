@@ -26,6 +26,8 @@ import {
   TaskUpdateInput,
   WorkLogAddInput,
   WorkLogListInput,
+  WorkPauseInput,
+  WorkResumeInput,
   WorkStatusInput,
 } from "./schemas.ts"
 import {
@@ -503,7 +505,12 @@ export default Plugin.define({
       failures: string[]
     }
     const activityBySession = new Map<string, SessionActivity>()
-    const heartbeatUnavailableSessions = new Set<string>()
+    interface HeartbeatBackoffState {
+      readonly attempts: number
+      readonly unavailableUntil: number
+      readonly disabled: boolean
+    }
+    const heartbeatBackoff = new Map<string, HeartbeatBackoffState>()
     const promptEpochs = new Map<string, number>()
     const idleInFlight = new Map<string, { readonly epoch: number; readonly promise: Promise<void> }>()
     const processedHeartbeatSignals = new Map<string, string[]>()
@@ -682,22 +689,33 @@ export default Plugin.define({
       if (ms % 60000 === 0) return `${ms / 60000} ${ms === 60000 ? "minute" : "minutes"}`
       return `${Math.max(1, Math.round(ms / 1000))} seconds`
     }
+    const deleteAutomationById = async (automationID: string, label: string): Promise<void> => {
+      const api = automationApi()
+      if (!api?.delete) return
+      try {
+        await api.delete({ automationID })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (!/not found/i.test(message)) console.warn(`[stayAlive] failed ${label}:`, error)
+      }
+    }
+    const heartbeatBackoffBlocked = (sessionId: string, now: number): boolean => {
+      const backoff = heartbeatBackoff.get(sessionId)
+      if (!backoff) return false
+      if (backoff.disabled) return true
+      if (backoff.unavailableUntil > now) return true
+      heartbeatBackoff.delete(sessionId)
+      return false
+    }
     const ensureHeartbeatAutomation = async (sessionId: string, refresh = false): Promise<string | null> => {
       if (!config.tasks || config.maxTaskContinuations <= 0) return null
-      if (!config.heartbeat || heartbeatUnavailableSessions.has(sessionId)) return null
+      if (!config.heartbeat || heartbeatBackoffBlocked(sessionId, Date.now())) return null
       const api = automationApi()
       if (!api?.create) return null
       let worker = workerFor(sessionId)
       if (worker.automation_id) {
         if (!refresh) return worker.automation_id
-        if (api.delete) {
-          try {
-            await api.delete({ automationID: worker.automation_id })
-          } catch (error) {
-            const message = error instanceof Error ? error.message : String(error)
-            if (!/not found/i.test(message)) console.warn("[stayAlive] failed replacing heartbeat automation:", error)
-          }
-        }
+        await deleteAutomationById(worker.automation_id, "replacing heartbeat automation")
         worker = patchWorker(sessionId, { automation_id: null, next_wake_at: null })
       }
       if (config.maxHeartbeats > 0 && worker.heartbeat_count >= config.maxHeartbeats) return null
@@ -726,6 +744,7 @@ export default Plugin.define({
         const info = created as { id?: unknown; data?: { id?: unknown } } | undefined
         const id = String(info?.id ?? info?.data?.id ?? "")
         if (!id) throw new Error("automation create returned no id")
+        heartbeatBackoff.delete(sessionId)
         const nextWakeAt = Date.now() + effectiveIntervalMs
         patchWorker(sessionId, { automation_id: id, next_wake_at: nextWakeAt })
         logJournal(sessionId, "heartbeat", `Scheduled heartbeat wakeup every ${heartbeatDuration(effectiveIntervalMs)}`, {
@@ -735,15 +754,24 @@ export default Plugin.define({
         })
         return id
       } catch (error) {
-        heartbeatUnavailableSessions.add(sessionId)
         const message = error instanceof Error ? error.message : String(error)
+        const now = Date.now()
+        const previous = heartbeatBackoff.get(sessionId)
         console.warn("[stayAlive] failed to schedule heartbeat automation:", error)
         if (/disabled/i.test(message)) {
-          logJournal(sessionId, "note", "Heartbeat automation is unavailable because automations are disabled in OpenCode config.", {
-            tags: ["heartbeat", "disabled"],
-          })
+          heartbeatBackoff.set(sessionId, { attempts: (previous?.attempts ?? 0) + 1, unavailableUntil: Number.POSITIVE_INFINITY, disabled: true })
+          if (!previous?.disabled) {
+            logJournal(sessionId, "note", "Heartbeat automation is unavailable because automations are disabled in OpenCode config.", {
+              tags: ["heartbeat", "disabled"],
+            })
+          }
         } else {
+          const attempts = (previous && !previous.disabled ? previous.attempts : 0) + 1
+          const delayMs = Math.min(600000, 60000 * 2 ** Math.min(8, attempts - 1))
+          heartbeatBackoff.set(sessionId, { attempts, unavailableUntil: now + delayMs, disabled: false })
           logJournal(sessionId, "blocker", `Could not schedule heartbeat automation: ${previewText(message, 300)}`, {
+            details: `attempt=${attempts} retry_in_ms=${delayMs}`,
+            next_step: workerFor(sessionId).next_step ?? undefined,
             tags: ["heartbeat", "scheduler-error"],
           })
         }
@@ -754,16 +782,7 @@ export default Plugin.define({
       const worker = store.getWorkerState(sessionId)
       const id = worker?.automation_id
       if (!id) return
-      const api = automationApi()
-      if (api?.delete) {
-        try {
-          await api.delete({ automationID: id })
-        } catch (error) {
-          // Automation may already have been deleted or expired; local state still clears.
-          const message = error instanceof Error ? error.message : String(error)
-          if (!/not found/i.test(message)) console.warn("[stayAlive] failed to delete heartbeat automation:", error)
-        }
-      }
+      await deleteAutomationById(id, "deleting heartbeat automation")
       patchWorker(sessionId, { automation_id: null, next_wake_at: null })
     }
     const scheduleHeartbeatAfterStop = async (sessionId: string): Promise<string | null> => {
@@ -1283,11 +1302,17 @@ export default Plugin.define({
           const limit = Math.max(1, Math.min(200, Math.round(limitRaw ?? 20)))
           const kind = asString(input.kind)?.trim().toLowerCase()
           const since = asNumber(input.since_ms)
+          const queryText = asString(input.query)?.trim()
+          const goalId = asNumber(input.goal_id)
+          const taskId = asNumber(input.task_id)
           const entries = new Map<number, WorkJournalEntry>()
           for (const entry of store.listJournal({
             sessionId,
             kind: kind || undefined,
             since: since ?? undefined,
+            query: queryText || undefined,
+            goalId: goalId !== undefined ? Math.round(goalId) : undefined,
+            taskId: taskId !== undefined ? Math.round(taskId) : undefined,
             limit,
           }))
             entries.set(entry.id, entry)
@@ -1295,6 +1320,9 @@ export default Plugin.define({
             projectScope,
             kind: kind || undefined,
             since: since ?? undefined,
+            query: queryText || undefined,
+            goalId: goalId !== undefined ? Math.round(goalId) : undefined,
+            taskId: taskId !== undefined ? Math.round(taskId) : undefined,
             limit,
           }))
             entries.set(entry.id, entry)
@@ -1330,6 +1358,76 @@ export default Plugin.define({
               phase: worker?.phase ?? null,
               automation_id: worker?.automation_id ?? null,
             },
+          }
+        },
+      })
+
+      editor.add({
+        name: "work_pause",
+        description:
+          "Manually pause stayAlive's autonomous worker for this session: removes heartbeat automation, clears the current continuation burst, preserves tasks/goals/journal, and stays paused across user prompts until work_resume is called.",
+        input: WorkPauseInput,
+        execute: async (rawInput, context): Promise<Tool.Result> => {
+          const input = (rawInput ?? {}) as Record<string, unknown>
+          const sessionId = String(context.sessionID)
+          const reasonRaw = asString(input.reason)?.trim()
+          const reason = `manual: ${previewText(reasonRaw || "paused via work_pause", 480)}`
+          workerFor(sessionId)
+          await clearLoopState(sessionId)
+          await removeHeartbeatAutomation(sessionId)
+          const updated = patchWorker(sessionId, {
+            status: "paused",
+            phase: "waiting",
+            pause_reason: reason,
+            next_wake_at: null,
+          })
+          logJournal(sessionId, "decision", `Worker paused manually${reasonRaw ? `: ${previewText(reasonRaw, 480)}` : ""}`, {
+            next_step: updated.next_step ?? undefined,
+            tags: ["manual", "paused"],
+          })
+          return {
+            content: `Worker paused manually for session ${sessionId}\n${workerStatusLines(updated).join("\n")}`,
+            metadata: { status: updated.status, pause_reason: updated.pause_reason },
+          }
+        },
+      })
+
+      editor.add({
+        name: "work_resume",
+        description:
+          "Resume stayAlive's autonomous worker after manual pause or budget/blocker pause: resets per-run budgets and failures, clears blocker/pause state, keeps goals/tasks/journal, and allows the next idle cycle to continue autonomously.",
+        input: WorkResumeInput,
+        execute: async (rawInput, context): Promise<Tool.Result> => {
+          const input = (rawInput ?? {}) as Record<string, unknown>
+          const sessionId = String(context.sessionID)
+          const before = workerFor(sessionId)
+          const nextStepRaw = asString(input.next_step)?.trim()
+          const now = Date.now()
+          await clearLoopState(sessionId)
+          heartbeatBackoff.delete(sessionId)
+          const updated = patchWorker(sessionId, {
+            status: "active",
+            phase: "observe",
+            heartbeat_count: 0,
+            reflection_count: 0,
+            plan_count: 0,
+            failures: 0,
+            estimated_chars: 0,
+            pause_reason: null,
+            blocker_reason: null,
+            next_wake_at: null,
+            last_error: null,
+            started_at: now,
+            next_step: nextStepRaw ? previewText(nextStepRaw, 600) : before.next_step,
+          })
+          logJournal(sessionId, "decision", `Worker resumed manually${nextStepRaw ? `: ${previewText(nextStepRaw, 300)}` : ""}`, {
+            details: `previous_status=${before.status} previous_pause=${before.pause_reason ?? "(none)"}`,
+            next_step: updated.next_step ?? undefined,
+            tags: ["manual", "resumed"],
+          })
+          return {
+            content: `Worker resumed manually for session ${sessionId}\n${workerStatusLines(updated).join("\n")}`,
+            metadata: { status: updated.status },
           }
         },
       })
@@ -1978,11 +2076,33 @@ export default Plugin.define({
     }
     const handleAutomationHeartbeatWake = async (sessionId: string, signal: ContextHeartbeatSignal): Promise<void> => {
       if (!config.heartbeat) return
-      const before = store.getWorkerState(sessionId)
+      let before = store.getWorkerState(sessionId)
       if (!before) return
-      if (!before.automation_id && before.status !== "active") return
-      if (signal.automationId && before.automation_id && signal.automationId !== before.automation_id) return
       if (!rememberHeartbeatSignal(sessionId, signal.key)) return
+      if (before.status === "paused" || before.status === "blocked" || before.status === "completed") {
+        if (signal.automationId) {
+          await deleteAutomationById(signal.automationId, "removing stale heartbeat automation")
+          if (before.automation_id === signal.automationId) {
+            patchWorker(sessionId, { automation_id: null, next_wake_at: null })
+          }
+          logJournal(sessionId, "note", `Removed stale heartbeat automation ${signal.automationId} while worker was ${before.status}`, {
+            tags: ["heartbeat", "orphan"],
+          })
+        }
+        return
+      }
+      if (signal.automationId && before.automation_id && signal.automationId !== before.automation_id) {
+        await deleteAutomationById(signal.automationId, "removing orphan heartbeat automation")
+        logJournal(sessionId, "note", `Removed stale orphan heartbeat automation ${signal.automationId}; active automation is ${before.automation_id}`, {
+          tags: ["heartbeat", "orphan"],
+        })
+        return
+      }
+      if (!before.automation_id && before.status !== "active" && before.status !== "idle") return
+      if (!before.automation_id && signal.automationId) {
+        // Crash window after remote automation creation but before worker_state persisted automation_id.
+        before = patchWorker(sessionId, { automation_id: signal.automationId })
+      }
       bumpPromptEpoch(sessionId)
       activityBySession.delete(sessionId)
       await removeHeartbeatAutomation(sessionId)
@@ -2005,7 +2125,7 @@ export default Plugin.define({
         tags: ["heartbeat"],
       })
       await clearLoopState(sessionId)
-      heartbeatUnavailableSessions.delete(sessionId)
+      heartbeatBackoff.delete(sessionId)
     }
     if (config.inject || config.heartbeat) {
       await ctx.session.hook("context", async (event) => {
@@ -2054,7 +2174,11 @@ export default Plugin.define({
           await flushSessionActivity(sessionId)
           const now = Date.now()
           const worker = workerFor(sessionId)
-          if (heartbeatWake) {
+          const manualPaused =
+            worker.status === "paused" &&
+            typeof worker.pause_reason === "string" &&
+            worker.pause_reason.startsWith("manual:")
+          if (heartbeatWake && !manualPaused) {
             const nextCount = worker.heartbeat_count + 1
             await removeHeartbeatAutomation(sessionId)
             patchWorker(sessionId, {
@@ -2072,6 +2196,20 @@ export default Plugin.define({
               details: previewText(promptText.replaceAll(HEARTBEAT_MARKER, ""), 600),
               next_step: worker.next_step ?? undefined,
               tags: ["heartbeat"],
+            })
+            heartbeatBackoff.delete(sessionId)
+          } else if (manualPaused) {
+            patchWorker(sessionId, {
+              status: "paused",
+              phase: "waiting",
+              pause_reason: worker.pause_reason,
+              blocker_reason: null,
+              next_wake_at: null,
+            })
+            logJournal(sessionId, "prompt", `User request while manually paused: ${previewText(promptText || "(empty prompt)", 500)}`, {
+              details: "Autonomous worker remains paused until work_resume or work_pause is cleared manually.",
+              next_step: worker.next_step ?? undefined,
+              tags: ["user-input", "manual-paused"],
             })
           } else {
             const previousBlocker =
@@ -2096,7 +2234,8 @@ export default Plugin.define({
               tags: ["user-input"],
             })
           }
-          heartbeatUnavailableSessions.delete(sessionId)
+          const backoff = heartbeatBackoff.get(sessionId)
+          if (backoff && !backoff.disabled) heartbeatBackoff.delete(sessionId)
           activityBySession.delete(sessionId)
           if (config.tasks || config.reflection || config.planning || config.heartbeat)
             await clearLoopState(sessionId)
@@ -2137,6 +2276,7 @@ export default Plugin.define({
 
           const activity = await flushSessionActivity(sessionId)
           let worker = workerFor(sessionId)
+          if (worker.status === "paused") return
           const dirtyPrompt = dirtyAuditSessions.has(sessionId)
           const preBlocks = pendingTaskBlocks(sessionId)
           const preGoals = activeGoalRecords(sessionId)

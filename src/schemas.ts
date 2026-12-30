@@ -348,6 +348,9 @@ export const WorkLogListInput: JsonSchema = {
     kind: journalQueryKindSchema,
     limit: { type: "integer", minimum: 1, maximum: 200, description: "Maximum entries to return. Defaults to 20." },
     since_ms: { type: "integer", minimum: 0, description: "Only entries created at or after this epoch millisecond timestamp." },
+    query: { type: "string", description: "Case-insensitive substring search across summary, details, evidence and next_step." },
+    goal_id: { type: "integer", minimum: 1, description: "Only entries linked to this goal memory id." },
+    task_id: { type: "integer", minimum: 1, description: "Only entries linked to this task-list memory id." },
   },
 }
 
@@ -355,4 +358,20 @@ export const WorkStatusInput: JsonSchema = {
   type: "object",
   additionalProperties: false,
   properties: {},
+}
+
+export const WorkPauseInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    reason: { type: "string", maxLength: 500, description: "Optional human reason shown in worker pause_reason and journal." },
+  },
+}
+
+export const WorkResumeInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    next_step: { type: "string", maxLength: 500, description: "Optional replacement concrete next step for the resumed autonomous run." },
+  },
 }

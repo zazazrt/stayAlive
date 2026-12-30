@@ -3,6 +3,8 @@ import test from "node:test"
 import pluginModule from "../src/index.ts"
 const plugin = pluginModule as unknown as { id: string; setup: (ctx: any) => Promise<(() => void) | void> }
 
+const HEARTBEAT_MARKER_FOR_TEST = "=== stayAlive heartbeat ==="
+
 interface FakeTool {
   name: string
   description: string
@@ -140,6 +142,8 @@ test("plugin registers tools, command and injects memories into context", async 
       "work_log_add",
       "work_log_list",
       "work_status",
+      "work_pause",
+      "work_resume",
     ],
   )
   assert.equal(h.commands.length, 1)
@@ -1607,4 +1611,236 @@ test("previewText bounds scanning cost for multi-megabyte inputs while preservin
   assert.ok(preview.length <= 240, `preview length ${preview.length} exceeded limit`)
   assert.match(preview, /^token token/)
   assert.ok(elapsed < 1000, `huge preview took ${Math.round(elapsed)}ms`)
+})
+
+test("work_pause keeps worker paused across user prompts and work_resume restarts autonomous continuation", async () => {
+  const h = harness({
+    tasks: true,
+    maxTaskContinuations: 1,
+    maxTaskStalls: 5,
+    curate: false,
+    audit: false,
+    planning: false,
+    reflection: false,
+    heartbeat: true,
+    journal: true,
+  })
+  const cleanup = await plugin.setup(h.ctx)
+  await h.tool("task_set").execute(
+    { items: [{ text: "Manual pause task", status: "pending" }], key: "task/manual-pause" },
+    { sessionID: "ses_manual_pause" },
+  )
+  await h.hooks["session:experimental.idle"]?.({ sessionID: "ses_manual_pause", background: [] })
+  await h.hooks["session:experimental.idle"]?.({ sessionID: "ses_manual_pause", background: [] })
+  assert.equal(h.synthetics.length, 1)
+  assert.equal(h.automations.size, 1)
+
+  const paused = await h.tool("work_pause").execute({ reason: "用户要求暂停自动循环" }, { sessionID: "ses_manual_pause" })
+  assert.match(String(paused.content), /Worker paused manually/)
+  assert.equal(h.automations.size, 0)
+  let status = await h.tool("work_status").execute({}, { sessionID: "ses_manual_pause" })
+  assert.match(String(status.content), /status: paused/)
+  assert.match(String(status.content), /pause=manual: 用户要求暂停自动循环/)
+
+  await h.hooks["session:prompt"]?.({ sessionID: "ses_manual_pause", prompt: { text: "普通聊天不应恢复自动循环" } })
+  await h.hooks["session:experimental.idle"]?.({ sessionID: "ses_manual_pause", background: [] })
+  assert.equal(h.synthetics.length, 1, "manually paused worker must not synthesize continuations")
+  assert.equal(h.automations.size, 0)
+  status = await h.tool("work_status").execute({}, { sessionID: "ses_manual_pause" })
+  assert.match(String(status.content), /status: paused/)
+  assert.match(String(status.content), /pause=manual: 用户要求暂停自动循环/)
+
+  const resumed = await h.tool("work_resume").execute({ next_step: "Resume checkpoint work" }, { sessionID: "ses_manual_pause" })
+  assert.match(String(resumed.content), /Worker resumed manually/)
+  status = await h.tool("work_status").execute({}, { sessionID: "ses_manual_pause" })
+  assert.match(String(status.content), /status: active/)
+  assert.match(String(status.content), /pause=\(none\)/)
+  assert.match(String(status.content), /Next step: Resume checkpoint work/)
+  await h.hooks["session:experimental.idle"]?.({ sessionID: "ses_manual_pause", background: [] })
+  assert.equal(h.synthetics.length, 2)
+  assert.equal(h.synthetics[1].metadata?.continuation, 1)
+  const journal = await h.tool("work_log_list").execute({ query: "manual", limit: 20 }, { sessionID: "ses_manual_pause" })
+  assert.match(String(journal.content), /Worker paused manually/)
+  assert.match(String(journal.content), /Worker resumed manually/)
+  await cleanup?.()
+})
+
+test("heartbeat scheduling failures back off transiently and retry after the backoff window", async () => {
+  const realNow = Date.now
+  const h = harness({
+    tasks: true,
+    maxTaskContinuations: 1,
+    maxTaskStalls: 5,
+    curate: false,
+    audit: false,
+    planning: false,
+    reflection: false,
+    heartbeat: true,
+    journal: true,
+  })
+  const cleanup = await plugin.setup(h.ctx)
+  await h.tool("task_set").execute(
+    { items: [{ text: "Heartbeat backoff task", status: "pending" }], key: "task/hb-backoff" },
+    { sessionID: "ses_hb_backoff" },
+  )
+  const originalCreate = h.ctx.experimental.automation.create
+  let createCalls = 0
+  h.ctx.experimental.automation.create = async (input: any) => {
+    createCalls += 1
+    if (createCalls === 1) throw new Error("temporary automation IPC unavailable")
+    return await originalCreate(input)
+  }
+  try {
+    await h.hooks["session:experimental.idle"]?.({ sessionID: "ses_hb_backoff", background: [] })
+    await h.hooks["session:experimental.idle"]?.({ sessionID: "ses_hb_backoff", background: [] })
+    assert.equal(createCalls, 1)
+    assert.equal(h.automations.size, 0)
+    let status = await h.tool("work_status").execute({}, { sessionID: "ses_hb_backoff" })
+    assert.match(String(status.content), /status: idle/)
+    // Immediate repeated stop must respect backoff and not hammer the automation API.
+    await h.hooks["session:experimental.idle"]?.({ sessionID: "ses_hb_backoff", background: [] })
+    assert.equal(createCalls, 1)
+    const blockerJournal = await h.tool("work_log_list").execute({ kind: "blocker", query: "retry_in_ms", limit: 10 }, { sessionID: "ses_hb_backoff" })
+    assert.match(String(blockerJournal.content), /Could not schedule heartbeat automation/)
+    assert.match(String(blockerJournal.content), /retry_in_ms=/)
+    // Advance wall clock beyond the backoff window; the next stop retries and succeeds.
+    const shifted = realNow() + 61000
+    Date.now = () => shifted
+    await h.hooks["session:experimental.idle"]?.({ sessionID: "ses_hb_backoff", background: [] })
+    Date.now = realNow
+    assert.equal(createCalls, 2)
+    assert.equal(h.automations.size, 1)
+    status = await h.tool("work_status").execute({}, { sessionID: "ses_hb_backoff" })
+    assert.match(String(status.content), /status: idle phase=waiting/)
+    assert.match(String(status.content), /aut_test_1/)
+    const heartbeatJournal = await h.tool("work_log_list").execute({ kind: "heartbeat", limit: 10 }, { sessionID: "ses_hb_backoff" })
+    assert.match(String(heartbeatJournal.content), /Scheduled heartbeat wakeup/)
+  } finally {
+    Date.now = realNow
+  }
+  await cleanup?.()
+})
+
+test("heartbeat wake handler cleans stale/orphan automations without corrupting tracked state", async () => {
+  const h = harness({
+    tasks: true,
+    maxTaskContinuations: 1,
+    maxTaskStalls: 5,
+    curate: false,
+    audit: false,
+    planning: false,
+    reflection: false,
+    heartbeat: true,
+    journal: true,
+  })
+  const cleanup = await plugin.setup(h.ctx)
+  await h.tool("task_set").execute(
+    { items: [{ text: "Orphan cleanup task", status: "pending" }], key: "task/orphan-hb" },
+    { sessionID: "ses_orphan_hb" },
+  )
+  await h.hooks["session:experimental.idle"]?.({ sessionID: "ses_orphan_hb", background: [] })
+  await h.hooks["session:experimental.idle"]?.({ sessionID: "ses_orphan_hb", background: [] })
+  assert.equal(h.automations.size, 1)
+  const tracked = [...h.automations.values()][0]
+  assert.equal(tracked.id, "aut_test_1")
+
+  const sendHeartbeatContext = async (automationId: string, promptText: string) =>
+    await h.hooks["session:context"]?.({
+      sessionID: "ses_orphan_hb",
+      system: [{ text: "BASE" }],
+      tools: {},
+      messages: [
+        {
+          role: "user",
+          content: [{ type: "text", text: promptText }],
+          metadata: { source: "automation", automation: { id: automationId, name: "stale", run: 1 } },
+        },
+      ],
+    })
+
+  // Mismatched orphan automation fires while tracked automation exists: delete only orphan, keep tracked state intact.
+  h.automations.set("aut_orphan", {
+    id: "aut_orphan",
+    sessionID: "ses_orphan_hb",
+    name: "orphan",
+    trigger: { type: "every", every: "1 minute" },
+    action: { type: "prompt", prompt: `${HEARTBEAT_MARKER_FOR_TEST}\norphan prompt` },
+  })
+  await sendHeartbeatContext("aut_orphan", `${HEARTBEAT_MARKER_FOR_TEST}\norphan prompt`)
+  assert.equal(h.automations.has("aut_orphan"), false)
+  assert.equal(h.automations.has("aut_test_1"), true)
+  let status = await h.tool("work_status").execute({}, { sessionID: "ses_orphan_hb" })
+  assert.match(String(status.content), /heartbeats=0/)
+  assert.match(String(status.content), /aut_test_1/)
+  const orphanJournal = await h.tool("work_log_list").execute({ query: "orphan", limit: 10 }, { sessionID: "ses_orphan_hb" })
+  assert.match(String(orphanJournal.content), /Removed stale orphan heartbeat automation aut_orphan/)
+
+  // Manual pause + a stale remote automation that fires anyway: delete stale automation, stay paused.
+  await h.tool("work_pause").execute({ reason: "pause before stale firing" }, { sessionID: "ses_orphan_hb" })
+  assert.equal(h.automations.size, 0)
+  h.automations.set("aut_stale", {
+    id: "aut_stale",
+    sessionID: "ses_orphan_hb",
+    name: "stale",
+    trigger: { type: "every", every: "1 minute" },
+    action: { type: "prompt", prompt: `${HEARTBEAT_MARKER_FOR_TEST}\nstale prompt` },
+  })
+  await sendHeartbeatContext("aut_stale", `${HEARTBEAT_MARKER_FOR_TEST}\nstale prompt`)
+  assert.equal(h.automations.has("aut_stale"), false)
+  status = await h.tool("work_status").execute({}, { sessionID: "ses_orphan_hb" })
+  assert.match(String(status.content), /status: paused/)
+  assert.match(String(status.content), /heartbeats=0/)
+  assert.match(String(status.content), /Removed stale heartbeat automation aut_stale while worker was paused/)
+  await cleanup?.()
+})
+
+test("work_log_list filters journal entries by text query, goal_id and task_id", async () => {
+  const h = harness()
+  const cleanup = await plugin.setup(h.ctx)
+  await h.tool("work_log_add").execute(
+    {
+      kind: "decision",
+      summary: "Alpha rollout decision",
+      details: "Need CAPITAL budget approval",
+      goal_id: 7,
+      task_id: 3,
+    },
+    { sessionID: "ses_jfilter" },
+  )
+  await h.tool("work_log_add").execute(
+    {
+      kind: "failure",
+      summary: "Beta failure note",
+      details: "different details with 100% literal marker",
+      goal_id: 8,
+      task_id: 4,
+    },
+    { sessionID: "ses_jfilter" },
+  )
+  const byQuery = await h.tool("work_log_list").execute({ query: "capital budget", limit: 10 }, { sessionID: "ses_jfilter" })
+  assert.match(String(byQuery.content), /Work journal entries: 1/)
+  assert.match(String(byQuery.content), /Alpha rollout decision/)
+  const byUpper = await h.tool("work_log_list").execute({ query: "BETA FAILURE", limit: 10 }, { sessionID: "ses_jfilter" })
+  assert.match(String(byUpper.content), /Beta failure note/)
+  assert.doesNotMatch(String(byUpper.content), /Alpha rollout decision/)
+  const byGoal = await h.tool("work_log_list").execute({ goal_id: 7, limit: 10 }, { sessionID: "ses_jfilter" })
+  assert.match(String(byGoal.content), /Work journal entries: 1/)
+  assert.match(String(byGoal.content), /Alpha rollout decision/)
+  const byTask = await h.tool("work_log_list").execute({ task_id: 4, limit: 10 }, { sessionID: "ses_jfilter" })
+  assert.match(String(byTask.content), /Beta failure note/)
+  assert.doesNotMatch(String(byTask.content), /Alpha rollout decision/)
+  const literalPercent = await h.tool("work_log_list").execute({ query: "100% literal", limit: 10 }, { sessionID: "ses_jfilter" })
+  assert.match(String(literalPercent.content), /Beta failure note/)
+  assert.doesNotMatch(String(literalPercent.content), /Alpha rollout decision/)
+  await cleanup?.()
+})
+
+test("journal query supports Unicode case folding outside SQLite ASCII LIKE", async () => {
+  const h = harness()
+  const cleanup = await plugin.setup(h.ctx)
+  await h.tool("work_log_add").execute({ kind: "note", summary: "Привет Мир: проверка Unicode журнала" }, { sessionID: "ses_junicode" })
+  const lower = await h.tool("work_log_list").execute({ query: "привет мир", limit: 10 }, { sessionID: "ses_junicode" })
+  assert.match(String(lower.content), /Work journal entries: 1/)
+  assert.match(String(lower.content), /проверка Unicode/)
+  await cleanup?.()
 })
