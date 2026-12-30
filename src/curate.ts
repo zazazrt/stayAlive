@@ -612,9 +612,9 @@ export function applyAuditDecision(
     }
     for (const update of raw) {
       if (applied >= maxUpdates) break
-      applied++
       try {
-        if (!field.run(update)) skipped++
+        if (field.run(update)) applied++
+        else skipped++
       } catch (error) {
         skipped++
         errors.push(`${field.label} failed: ${errorMessage(error)}`)

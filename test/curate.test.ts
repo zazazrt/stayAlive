@@ -503,3 +503,25 @@ test("default scopes and project/session scope routing apply to memories, goals 
   assert.equal(store.getByKey("task/default")?.scope, context.sessionScope)
   store.close()
 })
+
+test("maxUpdates budget counts applied updates only", () => {
+  const store = new MemoryStore(":memory:")
+  const summary = applyAuditDecision(
+    store,
+    {
+      memories: [
+        { table: "not_a_real_table", action: "upsert", key: "bad/x", content: "bad" },
+        null,
+        { table: "preference", action: "upsert", key: "pref/applied", content: "must still apply" },
+        { table: "preference", action: "upsert", key: "pref/beyond-limit", content: "should stop at limit" },
+      ],
+    } as unknown as Parameters<typeof applyAuditDecision>[1],
+    { ...context, maxUpdates: 1 },
+  )
+  assert.equal(summary.memoryUpserts, 1)
+  assert.equal(summary.skipped, 2)
+  assert.equal(summary.errors.length, 0)
+  assert.equal(store.getByKey("pref/applied")?.content, "must still apply")
+  assert.equal(store.getByKey("pref/beyond-limit"), undefined)
+  store.close()
+})
