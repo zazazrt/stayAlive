@@ -943,13 +943,11 @@ export default Plugin.define({
       if (tokens.length === 0) return { pinned, relevant: [] }
       const scopes = sessionId ? readScopesForSession(sessionId) : readScopes
       const hits = new Map<number, { record: MemoryRecord; score: number }>()
-      for (const token of tokens) {
-        for (const scope of scopes) {
-          for (const record of store.list({ query: token, scope, limit: config.autoRelevantLimit })) {
-            const current = hits.get(record.id)
-            if (current) current.score += 1
-            else hits.set(record.id, { record, score: 1 })
-          }
+      for (const group of store.searchTokenGroups(tokens, scopes, config.autoRelevantLimit)) {
+        for (const record of group.records) {
+          const current = hits.get(record.id)
+          if (current) current.score += 1
+          else hits.set(record.id, { record, score: 1 })
         }
       }
       const pinnedIds = new Set(pinned.map((record) => record.id))
@@ -1057,13 +1055,19 @@ export default Plugin.define({
       goals: readonly MemoryRecord[],
       verdict?: AuditVerdict,
     ): string => {
+      const MAX_REMINDER_BLOCKS = 12
+      const MAX_REMINDER_ITEMS_PER_BLOCK = 60
+      const MAX_REMINDER_TEXT_CHARS = 240
+      const MAX_REMINDER_GOALS = 12
+      const preview = (text: string, limit: number): string =>
+        text.length > limit ? `${text.slice(0, Math.max(0, limit - 3)).trimEnd()}...` : text
       const lines: string[] = [
         "=== stayAlive task reminder ===",
         "You ended your turn, but stayAlive's long-term memory still records unfinished work:",
         "",
       ]
       if (blocks.length > 0) lines.push("Unfinished task checklist items:")
-      for (const block of blocks) {
+      for (const block of blocks.slice(0, MAX_REMINDER_BLOCKS)) {
         const head = [
           `memory #${block.record.id}`,
           block.record.key ? `key=${block.record.key}` : undefined,
@@ -1074,16 +1078,27 @@ export default Plugin.define({
           .filter(Boolean)
           .join(" ")
         lines.push(head)
-        for (const item of block.items) lines.push(`- #${block.record.id}:${item.index} [${item.status}] ${item.text}`)
+        const shown = block.items.slice(0, MAX_REMINDER_ITEMS_PER_BLOCK)
+        for (const item of shown) {
+          lines.push(`- #${block.record.id}:${item.index} [${item.status}] ${preview(item.text, MAX_REMINDER_TEXT_CHARS)}`)
+        }
+        if (block.items.length > shown.length) {
+          lines.push(`- ... and ${block.items.length - shown.length} more unfinished items in this task list`)
+        }
         lines.push("")
       }
+      if (blocks.length > MAX_REMINDER_BLOCKS) {
+        lines.push(`... ${blocks.length - MAX_REMINDER_BLOCKS} more task lists with unfinished items omitted`, "")
+      }
       if (goals.length > 0) lines.push("Active goals:")
-      for (const goal of goals) {
+      for (const goal of goals.slice(0, MAX_REMINDER_GOALS)) {
         lines.push(
-          `- goal memory #${goal.id}${goal.key ? ` key=${goal.key}` : ""}${goal.title ? ` title="${goal.title}"` : ""} scope=${goal.scope}: ${goal.content}`,
+          `- goal memory #${goal.id}${goal.key ? ` key=${goal.key}` : ""}${goal.title ? ` title="${goal.title}"` : ""} scope=${goal.scope}: ${preview(goal.content, MAX_REMINDER_TEXT_CHARS)}`,
         )
       }
-      if (goals.length > 0) lines.push("")
+      if (goals.length > MAX_REMINDER_GOALS) {
+        lines.push(`... ${goals.length - MAX_REMINDER_GOALS} more active goals omitted`, "")
+      } else if (goals.length > 0) lines.push("")
       if (verdict) {
         const statusLabel = verdict.status ?? "continue"
         lines.push(

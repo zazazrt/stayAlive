@@ -617,6 +617,10 @@ function needsUnicodeCaseFold(value: string): boolean {
   return false
 }
 
+function searchableText(record: MemoryRecord): string {
+  return `${record.content}\n${record.key ?? ""}\n${record.title ?? ""}\n${record.description ?? ""}\n${record.category ?? ""}\n${record.topic ?? ""}\n${record.goal ?? ""}\n${record.trigger ?? ""}\n${record.tags.join(",")}`.toLowerCase()
+}
+
 const TABLE_NAME: Record<MemoryKind, string> = {
   requirement: "requirements",
   preference: "preferences",
@@ -635,6 +639,12 @@ const TABLE_ORDER: Record<MemoryKind, string> = {
   skill: "importance",
   task: "priority",
   goal: "priority",
+}
+
+export interface TokenSearchGroup {
+  readonly token: string
+  readonly scope: string
+  readonly records: readonly MemoryRecord[]
 }
 
 export class MemoryStore {
@@ -1667,11 +1677,7 @@ export class MemoryStore {
     let filtered = records
     if (needle) {
       const lowerNeedle = needle.toLowerCase()
-      filtered = records.filter((record) =>
-        `${record.content}\n${record.key ?? ""}\n${record.title ?? ""}\n${record.description ?? ""}\n${record.category ?? ""}\n${record.topic ?? ""}\n${record.goal ?? ""}\n${record.trigger ?? ""}\n${record.tags.join(",")}`
-          .toLowerCase()
-          .includes(lowerNeedle),
-      )
+      filtered = records.filter((record) => searchableText(record).includes(lowerNeedle))
       filtered.sort(
         (a, b) =>
           this.score(this.toFacade(b), needle) - this.score(this.toFacade(a), needle) ||
@@ -1689,6 +1695,76 @@ export class MemoryStore {
     }
 
     return filtered.slice(0, limit).map((record) => this.toFacade({ ...record }))
+  }
+
+  searchTokenGroups(
+    tokensInput: readonly string[],
+    scopesInput: readonly string[],
+    perGroupLimit: number,
+  ): TokenSearchGroup[] {
+    const tokens = [...new Set(tokensInput.map((token) => token.toLowerCase()).filter((token) => token.length > 0))]
+    const scopes = [...new Set(scopesInput)]
+    if (tokens.length === 0 || scopes.length === 0) return []
+    const rawLimit = Math.floor(perGroupLimit)
+    if (!Number.isFinite(rawLimit) || rawLimit <= 0) return []
+    const limit = Math.min(500, rawLimit)
+    const db = this.connection()
+    const unicodeFallback = tokens.some((token) => needsUnicodeCaseFold(token))
+    const groups = new Map<string, { token: string; scope: string; items: { record: MemoryRecord; score: number }[] }>()
+    const scopeSql = scopes.map(() => "?").join(",")
+
+    for (const kind of MEMORY_KINDS) {
+      const clauses: string[] = [`scope IN (${scopeSql})`]
+      const params: unknown[] = [...scopes]
+      if (!unicodeFallback) {
+        const fields = SEARCH_FIELDS[kind]
+        const tokenClauses: string[] = []
+        for (const token of tokens) {
+          const pattern = `%${escapeLikePattern(token)}%`
+          for (const field of fields) {
+            tokenClauses.push(`${field} LIKE ? ESCAPE '\\'`)
+            params.push(pattern)
+          }
+          if (kind === "task") {
+            tokenClauses.push(
+              `EXISTS (SELECT 1 FROM task_items WHERE task_items.list_id = task_lists.id AND task_items.title LIKE ? ESCAPE '\\')`,
+            )
+            params.push(pattern)
+          }
+        }
+        clauses.push(`(${tokenClauses.join(" OR ")})`)
+      }
+      const rows = this.readRows(db, kind, clauses.join(" AND "), params, undefined)
+      for (const row of rows) {
+        const record = this.toFacade({ ...row })
+        const haystack = searchableText(record)
+        for (const token of tokens) {
+          if (!haystack.includes(token)) continue
+          const key = `${token}\u0000${record.scope}`
+          let group = groups.get(key)
+          if (!group) {
+            group = { token, scope: record.scope, items: [] }
+            groups.set(key, group)
+          }
+          group.items.push({ record, score: this.score(record, token) })
+        }
+      }
+    }
+
+    return [...groups.values()].map((group) => {
+      group.items.sort(
+        (a, b) =>
+          b.score - a.score ||
+          Number(b.record.pinned) - Number(a.record.pinned) ||
+          b.record.importance - a.record.importance ||
+          b.record.updated_at - a.record.updated_at,
+      )
+      return {
+        token: group.token,
+        scope: group.scope,
+        records: group.items.slice(0, limit).map((item) => item.record),
+      }
+    })
   }
 
   private score(record: MemoryRecord, needle: string): number {
