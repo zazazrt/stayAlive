@@ -413,6 +413,49 @@ function promptTextFromEvent(event: unknown): string {
   return candidates.find((value): value is string => typeof value === "string") ?? ""
 }
 
+interface ContextHeartbeatSignal {
+  readonly key: string
+  readonly text: string
+  readonly automationId?: string
+}
+
+function latestContextHeartbeatSignal(event: unknown): ContextHeartbeatSignal | undefined {
+  if (!event || typeof event !== "object") return undefined
+  const messages = (event as { messages?: unknown }).messages
+  if (!Array.isArray(messages)) return undefined
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]
+    if (!message || typeof message !== "object") continue
+    const record = message as Record<string, unknown>
+    if (record.role !== "user") continue
+    const text = promptTextFromMessageContent(record.content)
+    if (!text.includes(HEARTBEAT_MARKER)) return undefined
+    const metadata =
+      record.metadata && typeof record.metadata === "object"
+        ? (record.metadata as Record<string, unknown>)
+        : undefined
+    const automation =
+      metadata?.automation && typeof metadata.automation === "object"
+        ? (metadata.automation as Record<string, unknown>)
+        : undefined
+    const automationId = typeof automation?.id === "string" ? automation.id : undefined
+    const run = typeof automation?.run === "number" && Number.isFinite(automation.run) ? automation.run : undefined
+    const source = typeof metadata?.source === "string" ? metadata.source : undefined
+    if (!automationId && source !== "automation") {
+      // Still support runtimes that omit synthetic metadata only when the text is clearly a heartbeat prompt.
+      // The handler additionally requires an active automation_id before consuming state.
+    }
+    let hash = 2166136261
+    for (let i = 0; i < Math.min(text.length, 4000); i++) {
+      hash ^= text.charCodeAt(i)
+      hash = Math.imul(hash, 16777619)
+    }
+    const key = automationId ? `${automationId}:${run ?? 0}` : `marker:${hash >>> 0}:${text.length}`
+    return { key, text, automationId }
+  }
+  return undefined
+}
+
 export default Plugin.define({
   id: PLUGIN_ID,
   async setup(ctx: Context) {
@@ -461,6 +504,21 @@ export default Plugin.define({
     }
     const activityBySession = new Map<string, SessionActivity>()
     const heartbeatUnavailableSessions = new Set<string>()
+    const promptEpochs = new Map<string, number>()
+    const idleInFlight = new Map<string, { readonly epoch: number; readonly promise: Promise<void> }>()
+    const processedHeartbeatSignals = new Map<string, string[]>()
+    const bumpPromptEpoch = (sessionId: string): number => {
+      const next = (promptEpochs.get(sessionId) ?? 0) + 1
+      promptEpochs.delete(sessionId)
+      promptEpochs.set(sessionId, next)
+      while (promptEpochs.size > 512) {
+        const first = promptEpochs.keys().next().value
+        if (first === undefined) break
+        promptEpochs.delete(first)
+      }
+      return next
+    }
+    const promptEpochFor = (sessionId: string): number => promptEpochs.get(sessionId) ?? 0
     const activityFor = (sessionId: string): SessionActivity => {
       let activity = activityBySession.get(sessionId)
       if (!activity) {
@@ -482,8 +540,20 @@ export default Plugin.define({
     const workerFor = (sessionId: string): WorkerState =>
       store.getWorkerState(sessionId) ??
       store.updateWorkerState(sessionId, { project_scope: projectScope, directory: projectDirectory })
-    const patchWorker = (sessionId: string, patch: Parameters<typeof store.updateWorkerState>[1]): WorkerState =>
-      store.updateWorkerState(sessionId, patch)
+    const patchWorker = (sessionId: string, patch: Parameters<typeof store.updateWorkerState>[1]): WorkerState => {
+      const current = store.getWorkerState(sessionId)
+      if (current) {
+        let changed = false
+        for (const key of Object.keys(patch) as (keyof typeof patch)[]) {
+          if (patch[key] !== undefined && patch[key] !== current[key]) {
+            changed = true
+            break
+          }
+        }
+        if (!changed) return current
+      }
+      return store.updateWorkerState(sessionId, patch)
+    }
     const logJournal = (
       sessionId: string | null,
       kind: string,
@@ -578,11 +648,13 @@ export default Plugin.define({
           ? "blocker"
           : status === "done"
             ? "verification"
-            : counts.total > 0 && summary && summary.goalUpdates + summary.taskListsUpserted > 0
-              ? "plan"
-              : counts.total > 0
-                ? "decision"
-                : "progress"
+            : source === "reflection"
+              ? "reflection"
+              : counts.total > 0 && summary && summary.goalUpdates + summary.taskListsUpserted > 0
+                ? "plan"
+                : counts.total > 0
+                  ? "decision"
+                  : "progress"
       const summaryText =
         `${source}: verdict=${status ?? "unknown"}${decision.verdict?.reason ? ` — ${previewText(String(decision.verdict.reason), 400)}` : ""}` +
         ` (${counts.text})`
@@ -700,6 +772,11 @@ export default Plugin.define({
         const worker = store.getWorkerState(sessionId)
         if (worker && worker.status !== "paused" && worker.status !== "completed" && worker.status !== "blocked") {
           patchWorker(sessionId, { status: "idle", phase: "waiting" })
+        }
+      } else {
+        const worker = store.getWorkerState(sessionId)
+        if (worker && worker.status === "active") {
+          patchWorker(sessionId, { status: "idle", phase: "observe", next_wake_at: null })
         }
       }
       return id
@@ -1411,23 +1488,6 @@ export default Plugin.define({
       return { pinned, relevant }
     }
 
-    if (config.inject)
-    await ctx.session.hook("context", (event) => {
-      try {
-        const promptText = extractPromptText(event)
-        const { pinned, relevant } = gather(promptText, String(event.sessionID))
-        const block = buildMemoryInjection(pinned, relevant, {
-          maxChars: config.maxInjectChars,
-          maxPerMemory: config.maxInjectPerMemory,
-          maxRecords: config.maxInjectRecords,
-        })
-        if (!block) return
-        appendSystemBlock((event as unknown as { system?: unknown }).system, block)
-      } catch (error) {
-        console.warn("[stayAlive] context injection failed:", error)
-      }
-    })
-
     const taskRecordsForSession = (sessionId: string): MemoryRecord[] => {
       const records: MemoryRecord[] = []
       const seen = new Set<number>()
@@ -1512,55 +1572,19 @@ export default Plugin.define({
       const MAX_REMINDER_ITEMS_PER_BLOCK = 60
       const MAX_REMINDER_TEXT_CHARS = 240
       const MAX_REMINDER_GOALS = 12
+      const MAX_REMINDER_BLOCK_SECTION_CHARS = 16000
+      const MAX_REMINDER_GOAL_SECTION_CHARS = 2500
+      const MAX_REMINDER_JOURNAL_CHARS = 3000
       const preview = previewText
       const lines: string[] = [
         "=== stayAlive task reminder ===",
         "You ended your turn, but stayAlive's long-term memory still records unfinished work:",
         "",
       ]
-      if (blocks.length > 0) lines.push("Unfinished task checklist items:")
-      for (const block of blocks.slice(0, MAX_REMINDER_BLOCKS)) {
-        const head = [
-          `memory #${block.record.id}`,
-          block.record.key ? `key=${block.record.key}` : undefined,
-          block.record.title ? `title="${block.record.title}"` : undefined,
-          block.record.goal ? `goal="${block.record.goal}"` : undefined,
-          `scope=${block.record.scope}`,
-        ]
-          .filter(Boolean)
-          .join(" ")
-        lines.push(head)
-        const shown = block.items.slice(0, MAX_REMINDER_ITEMS_PER_BLOCK)
-        for (const item of shown) {
-          const markerText = preview(item.text.trim(), MAX_REMINDER_TEXT_CHARS)
-          lines.push(`- #${block.record.id}:${item.index} [${item.status}] ${markerText}`)
-        }
-        if (block.items.length > shown.length) {
-          lines.push(`- ... and ${block.items.length - shown.length} more unfinished items in this task list`)
-        }
-        lines.push("")
-      }
-      if (blocks.length > MAX_REMINDER_BLOCKS) {
-        lines.push(`... ${blocks.length - MAX_REMINDER_BLOCKS} more task lists with unfinished items omitted`, "")
-      }
-      if (goals.length > 0) lines.push("Active goals:")
-      for (const goal of goals.slice(0, MAX_REMINDER_GOALS)) {
-        lines.push(
-          `- goal memory #${goal.id}${goal.key ? ` key=${goal.key}` : ""}${goal.title ? ` title="${goal.title}"` : ""} scope=${goal.scope}: ${preview(goal.content, MAX_REMINDER_TEXT_CHARS)}`,
-        )
-      }
-      if (goals.length > MAX_REMINDER_GOALS) {
-        lines.push(`... ${goals.length - MAX_REMINDER_GOALS} more active goals omitted`, "")
-      } else if (goals.length > 0) lines.push("")
-      if (journalEntries && journalEntries.length > 0) {
-        lines.push("Recent work journal / handoff notes:")
-        lines.push(...formatJournalLines(journalEntries.slice(0, 10), 10))
-        lines.push("")
-      }
       if (verdict) {
         const statusLabel = verdict.status ?? "continue"
         lines.push(
-          `Audit verdict: ${statusLabel}${verdict.reason ? ` — ${verdict.reason}` : ""}${verdict.next_step ? ` Next step: ${verdict.next_step}` : ""}`,
+          `Audit verdict: ${statusLabel}${verdict.reason ? ` — ${preview(String(verdict.reason), 400)}` : ""}${verdict.next_step ? ` Next step: ${preview(String(verdict.next_step), 400)}` : ""}`,
         )
         if (statusLabel === "done") {
           lines.push(
@@ -1568,6 +1592,69 @@ export default Plugin.define({
           )
         }
         lines.push("")
+      }
+      if (blocks.length > 0) {
+        const blockLines: string[] = []
+        let blockChars = 0
+        let includedBlocks = 0
+        for (const block of blocks.slice(0, MAX_REMINDER_BLOCKS)) {
+          const head = [
+            `memory #${block.record.id}`,
+            block.record.key ? `key=${preview(String(block.record.key), 120)}` : undefined,
+            block.record.title ? `title="${preview(String(block.record.title), 160)}"` : undefined,
+            block.record.goal ? `goal="${preview(String(block.record.goal), 160)}"` : undefined,
+            `scope=${preview(String(block.record.scope), 100)}`,
+          ]
+            .filter(Boolean)
+            .join(" ")
+          if (blockChars + head.length + 90 > MAX_REMINDER_BLOCK_SECTION_CHARS) break
+          blockLines.push(head)
+          blockChars += head.length + 1
+          let shownCount = 0
+          for (const item of block.items.slice(0, MAX_REMINDER_ITEMS_PER_BLOCK)) {
+            const markerText = preview(item.text.trim(), MAX_REMINDER_TEXT_CHARS)
+            const line = `- #${block.record.id}:${item.index} [${item.status}] ${markerText}`
+            if (blockChars + line.length + 90 > MAX_REMINDER_BLOCK_SECTION_CHARS) break
+            blockLines.push(line)
+            blockChars += line.length + 1
+            shownCount += 1
+          }
+          if (block.items.length > shownCount) {
+            const note = `- ... and ${block.items.length - shownCount} more unfinished items in this task list`
+            blockLines.push(note)
+            blockChars += note.length + 1
+          }
+          blockLines.push("")
+          includedBlocks += 1
+        }
+        if (blocks.length > includedBlocks) {
+          blockLines.push(`... ${blocks.length - includedBlocks} more task lists with unfinished items omitted`, "")
+        }
+        lines.push("Unfinished task checklist items:", ...blockLines)
+      }
+      if (goals.length > 0) {
+        const goalLines: string[] = ["Active goals:"]
+        let goalChars = 0
+        let includedGoals = 0
+        for (const goal of goals.slice(0, MAX_REMINDER_GOALS)) {
+          const line = `- goal memory #${goal.id}${goal.key ? ` key=${preview(String(goal.key), 100)}` : ""}${goal.title ? ` title="${preview(String(goal.title), 140)}"` : ""} scope=${preview(String(goal.scope), 80)}: ${preview(goal.content, MAX_REMINDER_TEXT_CHARS)}`
+          if (goalChars + line.length + 80 > MAX_REMINDER_GOAL_SECTION_CHARS) break
+          goalLines.push(line)
+          goalChars += line.length + 1
+          includedGoals += 1
+        }
+        if (goals.length > includedGoals) {
+          goalLines.push(`... ${goals.length - includedGoals} more active goals omitted`)
+        }
+        goalLines.push("")
+        lines.push(...goalLines)
+      }
+      if (journalEntries && journalEntries.length > 0) {
+        lines.push(
+          "Recent work journal / handoff notes:",
+          ...formatJournalLines(journalEntries.slice(0, 10), 10, MAX_REMINDER_JOURNAL_CHARS),
+          "",
+        )
       }
       lines.push(
         "Continue working toward these unfinished tasks/goals now using your currently configured model and tools; do not claim completion without evidence.",
@@ -1839,7 +1926,7 @@ export default Plugin.define({
         phase: "waiting",
         blocker_reason: text,
         pause_reason: null,
-        next_step: nextStep ?? null,
+        next_step: nextStep ? previewText(String(nextStep), 600) : null,
         last_summary: `Blocked: ${text}`,
         active_goal_id: goals[0]?.id ?? null,
         active_task_id: blocks[0]?.record.id ?? null,
@@ -1875,6 +1962,79 @@ export default Plugin.define({
       if (hadWork) logJournal(sessionId, "verification", reason, { tags: ["completed"] })
     }
 
+    const rememberHeartbeatSignal = (sessionId: string, key: string): boolean => {
+      const keys = processedHeartbeatSignals.get(sessionId) ?? []
+      if (keys.includes(key)) return false
+      keys.push(key)
+      while (keys.length > 64) keys.shift()
+      processedHeartbeatSignals.delete(sessionId)
+      processedHeartbeatSignals.set(sessionId, keys)
+      while (processedHeartbeatSignals.size > 256) {
+        const first = processedHeartbeatSignals.keys().next().value
+        if (first === undefined) break
+        processedHeartbeatSignals.delete(first)
+      }
+      return true
+    }
+    const handleAutomationHeartbeatWake = async (sessionId: string, signal: ContextHeartbeatSignal): Promise<void> => {
+      if (!config.heartbeat) return
+      const before = store.getWorkerState(sessionId)
+      if (!before) return
+      if (!before.automation_id && before.status !== "active") return
+      if (signal.automationId && before.automation_id && signal.automationId !== before.automation_id) return
+      if (!rememberHeartbeatSignal(sessionId, signal.key)) return
+      bumpPromptEpoch(sessionId)
+      activityBySession.delete(sessionId)
+      await removeHeartbeatAutomation(sessionId)
+      const now = Date.now()
+      const nextCount = before.heartbeat_count + 1
+      patchWorker(sessionId, {
+        status: "active",
+        phase: "observe",
+        heartbeat_count: nextCount,
+        last_wake_at: now,
+        next_wake_at: null,
+        last_error: null,
+        blocker_reason: null,
+        pause_reason: null,
+        estimated_chars: before.estimated_chars + signal.text.length,
+      })
+      logJournal(sessionId, "heartbeat", `Heartbeat wakeup #${nextCount}`, {
+        details: previewText(signal.text.replaceAll(HEARTBEAT_MARKER, ""), 600),
+        next_step: before.next_step ?? undefined,
+        tags: ["heartbeat"],
+      })
+      await clearLoopState(sessionId)
+      heartbeatUnavailableSessions.delete(sessionId)
+    }
+    if (config.inject || config.heartbeat) {
+      await ctx.session.hook("context", async (event) => {
+        const sessionId = String((event as unknown as { sessionID?: unknown }).sessionID ?? "")
+        if (sessionId && config.heartbeat) {
+          try {
+            const signal = latestContextHeartbeatSignal(event)
+            if (signal) await handleAutomationHeartbeatWake(sessionId, signal)
+          } catch (error) {
+            console.warn("[stayAlive] heartbeat wake detection failed:", error)
+          }
+        }
+        if (!config.inject) return
+        try {
+          const promptText = extractPromptText(event)
+          const { pinned, relevant } = gather(promptText, sessionId)
+          const block = buildMemoryInjection(pinned, relevant, {
+            maxChars: config.maxInjectChars,
+            maxPerMemory: config.maxInjectPerMemory,
+            maxRecords: config.maxInjectRecords,
+          })
+          if (!block) return
+          appendSystemBlock((event as unknown as { system?: unknown }).system, block)
+        } catch (error) {
+          console.warn("[stayAlive] context injection failed:", error)
+        }
+      })
+    }
+
     if (
       (config.tasks && config.maxTaskContinuations > 0) ||
       config.curate ||
@@ -1888,6 +2048,7 @@ export default Plugin.define({
       await ctx.session.hook("prompt", async (event) => {
         try {
           const sessionId = String(event.sessionID)
+          bumpPromptEpoch(sessionId)
           const promptText = promptTextFromEvent(event)
           const heartbeatWake = promptText.includes(HEARTBEAT_MARKER)
           await flushSessionActivity(sessionId)
@@ -1946,6 +2107,19 @@ export default Plugin.define({
       })
 
       await ctx.session.hook("experimental.idle", async (event) => {
+        const lockSessionId = String(event?.sessionID ?? "")
+        const idleEpoch = promptEpochFor(lockSessionId)
+        const runningIdle = idleInFlight.get(lockSessionId)
+        if (runningIdle) {
+          if (runningIdle.epoch === idleEpoch) return
+          await runningIdle.promise.catch(() => {})
+          if (promptEpochFor(lockSessionId) !== idleEpoch) return
+        }
+        let releaseIdle!: () => void
+        const idleDone = new Promise<void>((resolve) => {
+          releaseIdle = resolve
+        })
+        if (lockSessionId) idleInFlight.set(lockSessionId, { epoch: idleEpoch, promise: idleDone })
         try {
           const sessionId = String(event.sessionID)
           const info = await ctx.session.get({ sessionID: sessionId }).catch(() => undefined)
@@ -1975,8 +2149,8 @@ export default Plugin.define({
             dirtyAuditSessions.delete(sessionId)
             const auditBlocks = taskBlocksForSession(sessionId, false)
             const auditPass = await runAuditPass(sessionId, auditBlocks, preGoals)
-            if (dirtyAuditSessions.has(sessionId)) {
-              // A new user prompt arrived while auditing; let its execution drive instead of applying stale results.
+            if (promptEpochFor(sessionId) !== idleEpoch) {
+              // A new user/heartbeat prompt arrived while auditing; let its execution drive instead of applying stale results.
               return
             }
             decision = auditPass.decision
@@ -1987,6 +2161,10 @@ export default Plugin.define({
               worker = patchWorker(sessionId, { failures: 0 })
             } else if (auditPass.attempted) {
               worker = patchWorker(sessionId, { failures: worker.failures + 1 })
+              logJournal(sessionId, "failure", "Audit generation failed or returned unparseable JSON", {
+                details: auditPass.text ? previewText(auditPass.text, 800) : "(no text returned)",
+                tags: ["audit", "generation-failure"],
+              })
             }
             worker = workerFor(sessionId)
           }
@@ -2022,7 +2200,7 @@ export default Plugin.define({
             config.maxPlans > 0
           ) {
             const planningAttempt = await runPlanningPass(sessionId)
-            if (dirtyAuditSessions.has(sessionId)) return
+            if (promptEpochFor(sessionId) !== idleEpoch) return
             if (planningAttempt.decision) {
               const planningSummary = applyDecisionSafely(sessionId, planningAttempt.decision)
               await reloadSkillsAfterSummary(planningSummary)
@@ -2032,6 +2210,16 @@ export default Plugin.define({
               goals = activeGoalRecords(sessionId)
               verdictStatus = auditVerdictStatus(planningAttempt.decision.verdict?.status)
               reminderVerdict = planningAttempt.decision.verdict
+              if (verdictStatus === "done" && blocks.length === 0 && goals.length > 0) {
+                for (const goal of goals) {
+                  try {
+                    store.update(goal.id, { status: "completed", source: "audit" })
+                  } catch (error) {
+                    console.warn("[stayAlive] failed to complete goal:", error)
+                  }
+                }
+                goals = activeGoalRecords(sessionId)
+              }
               if (verdictStatus === "blocked" && blocks.length + goals.length > 0) {
                 await markBlockedSession(
                   sessionId,
@@ -2042,6 +2230,10 @@ export default Plugin.define({
               }
             } else if (planningAttempt.attempted) {
               worker = patchWorker(sessionId, { failures: worker.failures + 1 })
+              logJournal(sessionId, "failure", "Planning generation failed or returned unparseable JSON", {
+                details: planningAttempt.text ? previewText(planningAttempt.text, 800) : "(no text returned)",
+                tags: ["planning", "generation-failure"],
+              })
             } else {
               // Planner budget/availability unavailable; continue with generic synthetic reminder as before.
             }
@@ -2052,7 +2244,7 @@ export default Plugin.define({
           if (blocks.length === 0 && goals.length === 0) {
             const reason =
               verdictStatus === "done"
-                ? `All tracked work completed: ${previewText(String(decision?.verdict?.reason ?? reminderVerdict?.reason ?? ""), 400)}`.trim()
+                ? `All tracked work completed: ${previewText(String(reminderVerdict?.reason ?? decision?.verdict?.reason ?? ""), 400)}`.trim()
                 : "No unfinished tasks or goals remain."
             await markCompletedSession(sessionId, reason)
             return
@@ -2086,7 +2278,7 @@ export default Plugin.define({
             active_goal_id: goals[0]?.id ?? null,
             active_task_id: blocks[0]?.record.id ?? null,
             last_summary: reminderVerdict?.reason ? previewText(String(reminderVerdict.reason), 600) : worker.last_summary,
-            next_step: reminderVerdict?.next_step ? String(reminderVerdict.next_step) : worker.next_step,
+            next_step: reminderVerdict?.next_step ? previewText(String(reminderVerdict.next_step), 600) : worker.next_step,
           })
 
           const pauseReason = budgetProblem(workerFor(sessionId), Date.now())
@@ -2108,7 +2300,7 @@ export default Plugin.define({
           if (state.stalls >= config.maxTaskStalls || state.count >= config.maxTaskContinuations) {
             await writeLoopState(sessionId, state)
             const reflectionAttempt = await runReflectionPass(sessionId)
-            if (dirtyAuditSessions.has(sessionId)) return
+            if (promptEpochFor(sessionId) !== idleEpoch) return
             if (reflectionAttempt.decision) {
               const reflectionSummary = applyDecisionSafely(sessionId, reflectionAttempt.decision)
               await reloadSkillsAfterSummary(reflectionSummary)
@@ -2148,6 +2340,10 @@ export default Plugin.define({
             } else {
               if (reflectionAttempt.attempted) {
                 worker = patchWorker(sessionId, { failures: workerFor(sessionId).failures + 1 })
+                logJournal(sessionId, "failure", "Reflection generation failed or returned unparseable JSON", {
+                  details: reflectionAttempt.text ? previewText(reflectionAttempt.text, 800) : "(no text returned)",
+                  tags: ["reflection", "generation-failure"],
+                })
                 const failureBudget = budgetProblem(workerFor(sessionId), Date.now())
                 if (failureBudget) {
                   await pauseForBudget(sessionId, failureBudget)
@@ -2209,6 +2405,9 @@ export default Plugin.define({
           })
         } catch (error) {
           console.warn("[stayAlive] task continuation failed:", error)
+        } finally {
+          releaseIdle()
+          if (lockSessionId && idleInFlight.get(lockSessionId)?.promise === idleDone) idleInFlight.delete(lockSessionId)
         }
       })
     }

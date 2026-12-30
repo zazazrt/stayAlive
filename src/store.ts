@@ -604,6 +604,7 @@ CREATE TABLE IF NOT EXISTS work_journal (
 
 CREATE INDEX IF NOT EXISTS idx_journal_session ON work_journal(session_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_journal_project ON work_journal(project_scope, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_journal_project_id ON work_journal(project_scope, id DESC);
 
 CREATE TABLE IF NOT EXISTS worker_state (
   session_id TEXT PRIMARY KEY,
@@ -802,7 +803,12 @@ export class MemoryStore {
     try {
       db.exec("PRAGMA busy_timeout = 5000")
       db.exec("PRAGMA foreign_keys = ON")
-      if (!isMemory) db.exec("PRAGMA journal_mode = WAL")
+      if (!isMemory) {
+        db.exec("PRAGMA journal_mode = WAL")
+        // WAL + synchronous=NORMAL keeps commits durable against process crashes while avoiding an fsync per write,
+        // which is dramatically faster on NAS/overlay filesystems where stayAlive databases often live.
+        db.exec("PRAGMA synchronous = NORMAL")
+      }
       db.exec("BEGIN IMMEDIATE")
       try {
         db.exec(CREATE_META)

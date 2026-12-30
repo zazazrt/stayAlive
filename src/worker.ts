@@ -108,40 +108,98 @@ export function classifyToolActivity(event: {
   return { meaningful: false }
 }
 
-export function formatJournalLines(entries: readonly WorkJournalEntry[], limit = 12): string[] {
+export function formatJournalLines(
+  entries: readonly WorkJournalEntry[],
+  limit = 12,
+  maxChars?: number,
+): string[] {
   if (entries.length === 0) return ["(no journal entries yet)"]
-  return entries.slice(0, limit).map((entry) => {
+  const lines: string[] = []
+  let chars = 0
+  let included = 0
+  for (const entry of entries.slice(0, Math.max(0, limit))) {
     const when = entry.created_at > 0 ? new Date(entry.created_at).toISOString() : ""
     const parts = [`#${entry.id} [${entry.kind}] ${when}`]
     if (entry.summary) parts.push(`summary=${previewText(entry.summary, 320)}`)
     if (entry.details) parts.push(`details=${previewText(entry.details, 400)}`)
     if (entry.evidence) parts.push(`evidence=${previewText(entry.evidence, 240)}`)
     if (entry.next_step) parts.push(`next_step=${previewText(entry.next_step, 240)}`)
-    return `- ${parts.join(" | ")}`
-  })
+    let line = `- ${parts.join(" | ")}`
+    const reserveForNote = 80
+    if (maxChars !== undefined && included > 0 && chars + line.length + reserveForNote > maxChars) break
+    if (maxChars !== undefined && included === 0 && line.length > maxChars) {
+      line = previewText(line, Math.max(80, maxChars))
+    }
+    lines.push(line)
+    chars += line.length + 1
+    included += 1
+  }
+  const omitted = entries.length - included
+  if (omitted > 0) lines.push(`- ... and ${omitted} older journal entries omitted`)
+  return lines
 }
 
-function formatGoalsForPrompt(goals: readonly MemoryRecord[], limit = 12): string[] {
+const PROMPT_BLOCK_CHARS = 17000
+const PROMPT_GOAL_CHARS = 4000
+const PROMPT_JOURNAL_CHARS = 4000
+
+function formatGoalsForPrompt(
+  goals: readonly MemoryRecord[],
+  limit = 12,
+  maxChars = PROMPT_GOAL_CHARS,
+): string[] {
   if (goals.length === 0) return ["(none)"]
-  return goals.slice(0, limit).map((goal) => {
+  const lines: string[] = []
+  let chars = 0
+  let included = 0
+  for (const goal of goals.slice(0, Math.max(0, limit))) {
     const rank = `priority=${goal.importance}${goal.pinned ? " pinned" : ""}`
-    return `memory #${goal.id} key=${goal.key ?? ""} title="${goal.title ?? ""}" scope=${goal.scope} ${rank}: ${previewText(goal.content, 400)}`
-  })
+    const line = `memory #${goal.id} key=${previewText(goal.key ?? "", 120)} title="${previewText(goal.title ?? "", 160)}" scope=${previewText(goal.scope, 100)} ${rank}: ${previewText(goal.content, 400)}`
+    if (included > 0 && chars + line.length + 90 > maxChars) break
+    lines.push(line)
+    chars += line.length + 1
+    included += 1
+  }
+  const omitted = goals.length - included
+  if (omitted > 0) lines.push(`... ${omitted} more active goal(s) omitted`)
+  return lines
 }
 
-function formatBlocksForPrompt(blocks: readonly TaskBlockLike[], limitBlocks = 12, limitItems = 40): string[] {
+function formatBlocksForPrompt(
+  blocks: readonly TaskBlockLike[],
+  limitBlocks = 12,
+  limitItems = 40,
+  maxChars = PROMPT_BLOCK_CHARS,
+): string[] {
   if (blocks.length === 0) return ["(none)"]
   const lines: string[] = []
-  for (const block of blocks.slice(0, limitBlocks)) {
-    lines.push(
-      `memory #${block.record.id} key=${block.record.key ?? ""} title="${block.record.title ?? ""}" goal="${block.record.goal ?? ""}" scope=${block.record.scope} priority=${block.record.importance}`,
-    )
-    for (const item of block.items.slice(0, limitItems)) {
-      lines.push(`  - #${block.record.id}:${item.index} [${item.status}] ${previewText(item.text, 240)}`)
+  let chars = 0
+  let includedBlocks = 0
+  for (const block of blocks.slice(0, Math.max(0, limitBlocks))) {
+    const header =
+      `memory #${block.record.id} key=${previewText(block.record.key ?? "", 100)} title="${previewText(block.record.title ?? "", 140)}" ` +
+      `goal="${previewText(block.record.goal ?? "", 140)}" scope=${previewText(block.record.scope, 80)} priority=${block.record.importance}`
+    if (chars + header.length + 100 > maxChars) break
+    lines.push(header)
+    chars += header.length + 1
+    let shown = 0
+    for (const item of block.items.slice(0, Math.max(0, limitItems))) {
+      const line = `  - #${block.record.id}:${item.index} [${item.status}] ${previewText(item.text, 240)}`
+      if (chars + line.length + 90 > maxChars) break
+      lines.push(line)
+      chars += line.length + 1
+      shown += 1
     }
-    if (block.items.length > limitItems) lines.push(`  - ... and ${block.items.length - limitItems} more items`)
+    const omittedItems = block.items.length - shown
+    if (omittedItems > 0) {
+      const note = `  - ... and ${omittedItems} more items`
+      lines.push(note)
+      chars += note.length + 1
+    }
+    includedBlocks += 1
   }
-  if (blocks.length > limitBlocks) lines.push(`... and ${blocks.length - limitBlocks} more task lists`)
+  const omittedBlocks = blocks.length - includedBlocks
+  if (omittedBlocks > 0) lines.push(`... and ${omittedBlocks} more task lists`)
   return lines
 }
 
@@ -212,13 +270,13 @@ export function buildPlanningPrompt(input: PlanningPromptInput): string {
     `Planning attempt: ${input.attempt}`,
     "",
     "## Active goals (highest priority first)",
-    ...formatGoalsForPrompt(input.goals),
+    ...formatGoalsForPrompt(input.goals, 12, PROMPT_GOAL_CHARS),
     "",
     "## Existing task lists",
-    ...formatBlocksForPrompt(input.blocks, 8, 20),
+    ...formatBlocksForPrompt(input.blocks, 8, 20, PROMPT_BLOCK_CHARS),
     "",
     "## Recent work journal",
-    ...formatJournalLines(input.journal, 12),
+    ...formatJournalLines(input.journal, 12, PROMPT_JOURNAL_CHARS),
     "",
     "## Required JSON output format",
     DECISION_FORMAT_EXAMPLE,
@@ -250,13 +308,13 @@ export function buildReflectionPrompt(input: ReflectionPromptInput): string {
     `Worker state: continuation=${input.state.cycle_count}, stalls=${input.state.stall_count}, heartbeats=${input.state.heartbeat_count}, reflections=${input.state.reflection_count}, failures=${input.state.failures}, attempt=${input.attempt}`,
     "",
     "## Active goals (highest priority first)",
-    ...formatGoalsForPrompt(input.goals),
+    ...formatGoalsForPrompt(input.goals, 12, PROMPT_GOAL_CHARS),
     "",
     "## Unfinished task checklists",
-    ...formatBlocksForPrompt(input.blocks),
+    ...formatBlocksForPrompt(input.blocks, 12, 40, PROMPT_BLOCK_CHARS),
     "",
     "## Recent work journal / failed attempts / handoff notes",
-    ...formatJournalLines(input.journal, 16),
+    ...formatJournalLines(input.journal, 16, PROMPT_JOURNAL_CHARS),
     "",
     "## Required JSON output format",
     DECISION_FORMAT_EXAMPLE,
@@ -291,22 +349,22 @@ export function buildHeartbeatPrompt(input: HeartbeatPromptInput): string {
     "",
     "## Current priority focus",
     focusGoal
-      ? `Top goal: memory #${focusGoal.id} key=${focusGoal.key ?? ""} title="${focusGoal.title ?? ""}" priority=${focusGoal.importance}${focusGoal.pinned ? " pinned" : ""}: ${previewText(focusGoal.content, 400)}`
+      ? `Top goal: memory #${focusGoal.id} key=${previewText(focusGoal.key ?? "", 120)} title="${previewText(focusGoal.title ?? "", 160)}" priority=${focusGoal.importance}${focusGoal.pinned ? " pinned" : ""}: ${previewText(focusGoal.content, 400)}`
       : "Top goal: (none)",
     focusBlock
-      ? `Top task list: memory #${focusBlock.record.id} key=${focusBlock.record.key ?? ""} title="${focusBlock.record.title ?? ""}" priority=${focusBlock.record.importance}, ${focusBlock.items.length} unfinished item(s)`
+      ? `Top task list: memory #${focusBlock.record.id} key=${previewText(focusBlock.record.key ?? "", 100)} title="${previewText(focusBlock.record.title ?? "", 140)}" priority=${focusBlock.record.importance}, ${focusBlock.items.length} unfinished item(s)`
       : "Top task list: (none)",
     "",
     "## Active goals (priority order)",
-    ...formatGoalsForPrompt(input.goals),
+    ...formatGoalsForPrompt(input.goals, 12, PROMPT_GOAL_CHARS),
     "",
     "## Unfinished task checklist items",
-    ...formatBlocksForPrompt(input.blocks),
+    ...formatBlocksForPrompt(input.blocks, 12, 40, PROMPT_BLOCK_CHARS),
     "",
     `Unfinished totals: ${totalPending} task item(s) across ${input.blocks.length} task list(s), ${input.goals.length} active goal(s).`,
     "",
     "## Recent work journal / handoff notes",
-    ...formatJournalLines(input.journal, 14),
+    ...formatJournalLines(input.journal, 14, PROMPT_JOURNAL_CHARS),
     "",
     "## Heartbeat instructions",
     "- Resume autonomously now using your configured model and tools; verify repository state/tests before editing anything.",
@@ -324,8 +382,8 @@ export function workerStatusLines(state: WorkerState | undefined): string[] {
   return [
     `Worker status: ${state.status} phase=${state.phase} heartbeats=${state.heartbeat_count} cycles=${state.cycle_count} stalls=${state.stall_count}`,
     `Worker totals: reflections=${state.reflection_count} plans=${state.plan_count} tool_calls=${state.tool_calls} failures=${state.failures} applied_updates=${state.applied_updates} estimated_chars=${state.estimated_chars}`,
-    `Worker automation: ${state.automation_id ?? "(none)"}; blocker=${state.blocker_reason ?? "(none)"}; pause=${state.pause_reason ?? "(none)"}`,
-    state.next_step ? `Next step: ${state.next_step}` : "",
-    state.last_summary ? `Last summary: ${state.last_summary}` : "",
+    `Worker automation: ${state.automation_id ?? "(none)"}; blocker=${state.blocker_reason ? previewText(state.blocker_reason, 400) : "(none)"}; pause=${state.pause_reason ? previewText(state.pause_reason, 400) : "(none)"}`,
+    state.next_step ? `Next step: ${previewText(state.next_step, 600)}` : "",
+    state.last_summary ? `Last summary: ${previewText(state.last_summary, 600)}` : "",
   ].filter(Boolean)
 }
