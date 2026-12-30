@@ -1006,22 +1006,31 @@ export class MemoryStore {
     }
   }
 
-  private rowToFull(db: SqliteDatabase, kind: MemoryKind, row: Record<string, unknown>): FullRecord {
+  private rowToFull(
+    db: SqliteDatabase,
+    kind: MemoryKind,
+    row: Record<string, unknown>,
+    presetItems?: readonly TaskRowItem[],
+  ): FullRecord {
     const tags = parseTags(row.tags)
     let items: TaskRowItem[] | undefined
     let content = String(row.content ?? "")
     if (kind === "task") {
-      const itemRows = this.queryAll(
-        db,
-        "SELECT position, title, status, notes FROM task_items WHERE list_id = ? ORDER BY position ASC",
-        Number(row.id),
-      )
-      items = itemRows.map((itemRow) => ({
-        position: Number(itemRow.position ?? 0),
-        title: String(itemRow.title ?? ""),
-        status: String(itemRow.status ?? "pending") as TaskStatus,
-        notes: asStringOrNull(itemRow.notes),
-      }))
+      if (presetItems !== undefined) {
+        items = [...presetItems]
+      } else {
+        const itemRows = this.queryAll(
+          db,
+          "SELECT position, title, status, notes FROM task_items WHERE list_id = ? ORDER BY position ASC",
+          Number(row.id),
+        )
+        items = itemRows.map((itemRow) => ({
+          position: Number(itemRow.position ?? 0),
+          title: String(itemRow.title ?? ""),
+          status: String(itemRow.status ?? "pending") as TaskStatus,
+          notes: asStringOrNull(itemRow.notes),
+        }))
+      }
       content = renderTaskContent(items.map((item) => ({ text: item.title, status: item.status })))
     }
     return {
@@ -1055,7 +1064,32 @@ export class MemoryStore {
     const sqlBase = `${TABLE_SELECT[kind]}${where ? ` WHERE ${where}` : ""} ORDER BY pinned DESC, ${TABLE_ORDER[kind]} DESC, updated_at DESC${limit !== undefined ? " LIMIT ?" : ""}`
     const finalParams = limit !== undefined ? [...(params ?? []), limit] : [...(params ?? [])]
     const rows = this.queryAll(db, sqlBase, ...finalParams)
-    return rows.map((row) => this.rowToFull(db, kind, row))
+    if (kind !== "task" || rows.length === 0) return rows.map((row) => this.rowToFull(db, kind, row))
+    // Batch-hydrate checklist items for every task row in one query instead of one child SELECT per row (N+1).
+    const ids = rows.map((row) => Number(row.id)).filter((id) => Number.isFinite(id))
+    const itemsByList = new Map<number, TaskRowItem[]>()
+    if (ids.length > 0) {
+      const itemRows = this.queryAll(
+        db,
+        "SELECT list_id, position, title, status, notes FROM task_items WHERE list_id IN (SELECT value FROM json_each(?)) ORDER BY list_id ASC, position ASC",
+        JSON.stringify(ids),
+      )
+      for (const itemRow of itemRows) {
+        const listId = Number(itemRow.list_id)
+        let bucket = itemsByList.get(listId)
+        if (!bucket) {
+          bucket = []
+          itemsByList.set(listId, bucket)
+        }
+        bucket.push({
+          position: Number(itemRow.position ?? 0),
+          title: String(itemRow.title ?? ""),
+          status: String(itemRow.status ?? "pending") as TaskStatus,
+          notes: asStringOrNull(itemRow.notes),
+        })
+      }
+    }
+    return rows.map((row) => this.rowToFull(db, kind, row, itemsByList.get(Number(row.id)) ?? []))
   }
 
   private insertRow(db: SqliteDatabase, record: FullRecord): void {

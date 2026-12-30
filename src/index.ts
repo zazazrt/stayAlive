@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { Plugin } from "@opencode/plugin"
 import type { SessionHooks } from "@opencode/plugin/promise/session"
 import type { Context } from "@opencode/plugin/promise/plugin"
@@ -248,14 +249,13 @@ function asTaskDrafts(value: unknown): TaskDraft[] | undefined {
 }
 
 function hashRecords(records: readonly MemoryRecord[]): string {
-  let value = 5381
-  const feed = (text: string) => {
-    for (let index = 0; index < text.length; index++) value = ((value << 5) + value + text.charCodeAt(index)) >>> 0
-  }
+  const hash = createHash("sha256")
   for (const record of records) {
-    feed(`${record.id}:${record.scope}:${record.content};`)
+    hash.update(`${record.id}:${record.scope}:`)
+    hash.update(record.content ?? "")
+    hash.update(";")
   }
-  return value.toString(36)
+  return hash.digest("base64url").slice(0, 24)
 }
 
 function projectScopeFor(directory: string): string {
@@ -2169,8 +2169,10 @@ export default Plugin.define({
             worker = workerFor(sessionId)
           }
 
-          let blocks = pendingTaskBlocks(sessionId)
-          let goals = activeGoalRecords(sessionId)
+          // No generation ran or no decision was applied: the pre-audit scans are still authoritative, avoid duplicate full scans.
+          const stateMaybeChangedByAudit = shouldAudit && decision !== undefined
+          let blocks = stateMaybeChangedByAudit ? pendingTaskBlocks(sessionId) : preBlocks
+          let goals = stateMaybeChangedByAudit ? activeGoalRecords(sessionId) : preGoals
           let verdictStatus = decision?.verdict ? auditVerdictStatus(decision.verdict.status) : undefined
           let reminderVerdict: AuditVerdict | undefined =
             verdictStatus && verdictStatus !== "blocked" ? decision?.verdict : undefined

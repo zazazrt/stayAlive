@@ -1594,3 +1594,17 @@ test("automation synthetic heartbeat prompt wakes worker through context hook me
   assert.equal((String(journal.content).match(/Heartbeat wakeup #1/g) ?? []).length, 1)
   await cleanup?.()
 })
+
+
+test("previewText bounds scanning cost for multi-megabyte inputs while preserving output length limit", async () => {
+  const { previewText } = await import("../src/worker.ts")
+  assert.equal(previewText("hello   world\n next", 30), "hello world next")
+  assert.equal(previewText("abcdefghijklmnopqrstuvwxyz", 10), "abcdefg...")
+  const huge = "token ".repeat(2_000_000) // 12MB
+  const started = performance.now()
+  const preview = previewText(huge, 240)
+  const elapsed = performance.now() - started
+  assert.ok(preview.length <= 240, `preview length ${preview.length} exceeded limit`)
+  assert.match(preview, /^token token/)
+  assert.ok(elapsed < 1000, `huge preview took ${Math.round(elapsed)}ms`)
+})

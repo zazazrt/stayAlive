@@ -17,9 +17,14 @@ export interface ToolActivityClassification {
 }
 
 export function previewText(text: string, limit: number): string {
-  const clean = text.replace(/\s+/g, " ").trim()
-  if (clean.length <= limit) return clean
-  return `${clean.slice(0, Math.max(0, limit - 3)).trimEnd()}...`
+  const raw = text ?? ""
+  const safeLimit = Math.max(1, Math.floor(limit))
+  // Never run whitespace collapse over an unbounded multi-megabyte string: only a bounded prefix can affect output.
+  const scanLimit = Math.max(safeLimit * 4 + 512, 1024)
+  const source = raw.length > scanLimit ? raw.slice(0, scanLimit) : raw
+  const clean = source.replace(/\s+/g, " ").trim()
+  if (clean.length <= safeLimit) return clean
+  return `${clean.slice(0, Math.max(0, safeLimit - 3)).trimEnd()}...`
 }
 
 const READ_ONLY_COMMAND =

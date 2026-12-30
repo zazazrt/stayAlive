@@ -100,31 +100,62 @@ function preview(value: string | null | undefined, max = 220): string {
 }
 
 export function buildAuditPrompt(input: AuditPromptInput): string {
+  const MAX_AUDIT_TASK_CHARS = 16000
+  const MAX_AUDIT_GOAL_CHARS = 3000
+  const MAX_AUDIT_MEMORY_CHARS = 6000
   const taskLines: string[] = []
+  let taskChars = 0
+  let includedTaskBlocks = 0
   for (const block of input.taskBlocks.slice(0, 12)) {
     const record = block.record
-    taskLines.push(
-      `Task list memory #${record.id} key=${record.key ?? ""} title="${record.title ?? ""}" status=${record.status ?? "active"} scope=${record.scope}` +
-        `${record.goal ? ` goal="${preview(record.goal, 200)}"` : ""}`,
-    )
+    const header =
+      `Task list memory #${record.id} key=${preview(record.key ?? "", 120)} title="${preview(record.title ?? "", 160)}" status=${record.status ?? "active"} scope=${preview(record.scope, 100)}` +
+      `${record.goal ? ` goal="${preview(record.goal, 160)}"` : ""}`
+    if (taskChars + header.length + 90 > MAX_AUDIT_TASK_CHARS) break
+    taskLines.push(header)
+    taskChars += header.length + 1
+    let shown = 0
     for (const item of block.items.slice(0, 60)) {
-      taskLines.push(`  - #${record.id}:${item.index} [${item.status}] ${preview(item.text, 240)}`)
+      const line = `  - #${record.id}:${item.index} [${item.status}] ${preview(item.text, 240)}`
+      if (taskChars + line.length + 90 > MAX_AUDIT_TASK_CHARS) break
+      taskLines.push(line)
+      taskChars += line.length + 1
+      shown += 1
     }
+    if (block.items.length > shown) {
+      const note = `  - ... and ${block.items.length - shown} more items`
+      taskLines.push(note)
+      taskChars += note.length + 1
+    }
+    includedTaskBlocks += 1
   }
-  const goalLines =
-    input.goals.length === 0
-      ? []
-      : input.goals.slice(0, 12).map(
-          (goal) =>
-            `Goal memory #${goal.id} key=${goal.key ?? ""} title="${goal.title ?? ""}" status=${goal.status ?? "active"} scope=${goal.scope}: ${preview(goal.content, 300)}`,
-        )
-  const memoryLines =
-    input.memories.length === 0
-      ? []
-      : input.memories.slice(0, 60).map(
-          (memory) =>
-            `#${memory.id} [${memory.kind}] key=${memory.key ?? ""} title="${memory.title ?? ""}" scope=${memory.scope}${memory.status ? ` status=${memory.status}` : ""}: ${preview(memory.content, 180)}`,
-        )
+  if (input.taskBlocks.length > includedTaskBlocks) {
+    taskLines.push(`... and ${input.taskBlocks.length - includedTaskBlocks} more task lists omitted`)
+  }
+  const goalLines: string[] = []
+  let goalChars = 0
+  let includedGoals = 0
+  for (const goal of input.goals.slice(0, 12)) {
+    const line = `Goal memory #${goal.id} key=${preview(goal.key ?? "", 120)} title="${preview(goal.title ?? "", 160)}" status=${goal.status ?? "active"} scope=${preview(goal.scope, 80)}: ${preview(goal.content, 300)}`
+    if (goalChars + line.length + 80 > MAX_AUDIT_GOAL_CHARS) break
+    goalLines.push(line)
+    goalChars += line.length + 1
+    includedGoals += 1
+  }
+  if (input.goals.length > includedGoals) goalLines.push(`... and ${input.goals.length - includedGoals} more goals omitted`)
+  const memoryLines: string[] = []
+  let memoryChars = 0
+  let includedMemories = 0
+  for (const memory of input.memories.slice(0, 60)) {
+    const line = `#${memory.id} [${memory.kind}] key=${preview(memory.key ?? "", 100)} title="${preview(memory.title ?? "", 140)}" scope=${preview(memory.scope, 80)}${memory.status ? ` status=${memory.status}` : ""}: ${preview(memory.content, 180)}`
+    if (memoryChars + line.length + 80 > MAX_AUDIT_MEMORY_CHARS) break
+    memoryLines.push(line)
+    memoryChars += line.length + 1
+    includedMemories += 1
+  }
+  if (input.memories.length > includedMemories) {
+    memoryLines.push(`... and ${input.memories.length - includedMemories} more memories omitted`)
+  }
 
   const sections: string[] = []
   sections.push(`You are stayAlive's autonomous memory curator and task auditor. Review the conversation above (including tool results) and update the user's long-term memory in SQLite for future sessions.`)
@@ -245,7 +276,13 @@ export function buildAuditPrompt(input: AuditPromptInput): string {
   return sections.join("\n\n")
 }
 
+const MAX_AUDIT_CANDIDATES = 256
+const MAX_AUDIT_CANDIDATE_CHARS = 1_000_000
+const MAX_AUDIT_CANDIDATE_WRAPPER_DEPTH = 8
+
 function findJsonObjectCandidates(source: string): string[] {
+  // Collect only shallow balanced objects (top-level or direct children, for simple wrappers). Deeply nested model
+  // output would otherwise create O(depth × size) duplicated slices and JSON.parse attempts (CPU/memory DoS).
   const candidates: string[] = []
   const stack: number[] = []
   let inString = false
@@ -265,7 +302,11 @@ function findJsonObjectCandidates(source: string): string[] {
     if (char === "{") stack.push(index)
     else if (char === "}" && stack.length > 0) {
       const start = stack.pop() as number
+      if (stack.length > MAX_AUDIT_CANDIDATE_WRAPPER_DEPTH) continue
+      const length = index - start + 1
+      if (length > MAX_AUDIT_CANDIDATE_CHARS) continue
       candidates.push(source.slice(start, index + 1))
+      if (candidates.length > MAX_AUDIT_CANDIDATES) candidates.shift()
     }
   }
   return candidates
