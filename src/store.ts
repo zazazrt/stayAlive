@@ -610,6 +610,13 @@ function escapeLikePattern(value: string): string {
   return value.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_")
 }
 
+function needsUnicodeCaseFold(value: string): boolean {
+  for (const char of value) {
+    if (char.codePointAt(0)! > 127 && char.toLowerCase() !== char.toUpperCase()) return true
+  }
+  return false
+}
+
 const TABLE_NAME: Record<MemoryKind, string> = {
   requirement: "requirements",
   preference: "preferences",
@@ -1639,7 +1646,7 @@ export class MemoryStore {
           params.push(tag)
         }
       }
-      if (needle) {
+      if (needle && !needsUnicodeCaseFold(needle)) {
         const pattern = `%${escapeLikePattern(needle)}%`
         const fields = SEARCH_FIELDS[kind]
         const fieldClauses = fields.map((field) => `${field} LIKE ? ESCAPE '\\'`)
@@ -1661,7 +1668,7 @@ export class MemoryStore {
     if (needle) {
       const lowerNeedle = needle.toLowerCase()
       filtered = records.filter((record) =>
-        `${record.content}\n${record.key ?? ""}\n${record.title ?? ""}\n${record.description ?? ""}\n${record.category ?? ""}\n${record.tags.join(",")}`
+        `${record.content}\n${record.key ?? ""}\n${record.title ?? ""}\n${record.description ?? ""}\n${record.category ?? ""}\n${record.topic ?? ""}\n${record.goal ?? ""}\n${record.trigger ?? ""}\n${record.tags.join(",")}`
           .toLowerCase()
           .includes(lowerNeedle),
       )

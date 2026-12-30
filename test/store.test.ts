@@ -514,3 +514,46 @@ test("task list status reconciles automatically when items complete, cancel or r
   assert.equal(reopenedGoal?.completed_at, null)
   store.close()
 })
+
+test("memory store list matches auxiliary fields and Unicode case-insensitively", () => {
+  const store = new MemoryStore(":memory:")
+  const info = store.upsert({
+    kind: "important_info",
+    content: "plain info body",
+    topic: "TOPIC-NEEDLE",
+    scope: "global",
+  })
+  const task = store.upsert({
+    kind: "task",
+    content: "- [ ] item",
+    title: "Task title",
+    goal: "GOAL-NEEDLE",
+    scope: "global",
+  })
+  const skill = store.upsert({
+    kind: "skill",
+    content: "skill body",
+    title: "skillname",
+    description: "DESC-NEEDLE",
+    trigger: "TRIGGER-NEEDLE",
+    scope: "global",
+  })
+  const unicode = store.upsert({
+    kind: "important_info",
+    content: "ПРИВЕТ CAFÉ ΜΉΛΟ mixed ASCII Needle",
+    scope: "global",
+  })
+  const ids = (kind: string, query: string) =>
+    store.list({ kind: kind as never, scope: "global", query, limit: 10 }).map((r) => r.id)
+  assert.deepEqual(ids("important_info", "TOPIC-NEEDLE"), [info.id])
+  assert.deepEqual(ids("important_info", "topic-needle"), [info.id])
+  assert.deepEqual(ids("task", "GOAL-NEEDLE"), [task.id])
+  assert.deepEqual(ids("task", "goal-needle"), [task.id])
+  assert.deepEqual(ids("skill", "TRIGGER-NEEDLE"), [skill.id])
+  assert.deepEqual(ids("skill", "desc-needle"), [skill.id])
+  assert.deepEqual(ids("important_info", "привет"), [unicode.id])
+  assert.deepEqual(ids("important_info", "café"), [unicode.id])
+  assert.deepEqual(ids("important_info", "μήλο"), [unicode.id])
+  assert.deepEqual(ids("important_info", "ascii needle"), [unicode.id])
+  store.close()
+})
