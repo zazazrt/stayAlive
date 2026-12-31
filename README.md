@@ -14,8 +14,9 @@ Long-term memory for [OpenCode](https://opencode.ai) agents backed by SQLite. On
 - **Reflection & replanning** — after `maxTaskStalls` stalled idle rounds or exhausted continuation count, stayAlive asks the model to diagnose why progress stalled and choose a materially different strategy, updating task lists/goals/memories and feeding the revised next step into the next continuation or reporting `blocked`.
 - **Work journal & handoff memory** — decisions, plans, attempts, failures, verification evidence, reflections, blockers and handoff notes are persisted per session/project in `work_journal` and injected into continuation reminders, planning/reflection prompts, heartbeat prompts and `/memory`; agents can also use `work_log_add` / `work_log_list` (kind/time/text/goal/task filters) / `work_status`. Explicit manual controls `work_pause` / `work_resume` pause autonomous cycling persistently across user prompts and resume with fresh per-run budgets while preserving tasks/goals/journal.
 - **Evidence-based progress & budget governance** — read-only commands do not count as progress; meaningful writes/tests/task updates/file mutations/plugin updates or checklist/goal hash changes reset stalls. Time (`maxRunMs`), heartbeat (`maxHeartbeats`), context-estimate (`maxEstimatedChars`) and consecutive generation failure (`maxConsecutiveFailures`) budgets pause the worker cleanly instead of looping.
+- **Authorized encrypted collaboration & hierarchical management** — local Ed25519 signing identity + X25519 encryption identity (`nodeId` binds signing key); signed invite token → receiver explicit local authorization → signed response token → initiator completion activates pinned-kernel link only after mutual manual authorization. No background listener/polling/reply/auto-execution exists. Peer `collab` mode or `management` mode with parent/child roles, directional capabilities, single-parent constraint, signed ancestor-cycle checks and delegation-depth budgets (`management` children can manage next level only within remaining budget − 1). Messages use ephemeral X25519 ECDH + HKDF-SHA256 + AES-256-GCM + Ed25519 signature with replay sliding window and size bounds; mailbox files are encrypted, quarantine bad envelopes and manual envelope-token transfer is supported. Inbound messages/directives stay `pending` until explicit get/sync/accept. Full protocol/threat model: [`docs/COLLABORATION.md`](docs/COLLABORATION.md).
 - **Dynamic context injection & lookup** — pinned memories plus keyword-relevant memories are injected into every primary request through system-prompt replacement (`context` hook), never persisted as stale synthetic history; scopes include `global`, project and current session.
-- **Agent tools** — `memory_save`, `memory_list`, `memory_read`, `memory_update`, `memory_delete`, `memory_stats`, `task_list`, `task_set`, `task_add`, `task_update`, `work_log_add`, `work_log_list`, `work_status`, `work_pause`, `work_resume`.
+- **Agent tools** — `memory_save`, `memory_list`, `memory_read`, `memory_update`, `memory_delete`, `memory_stats`, `task_list`, `task_set`, `task_add`, `task_update`, `work_log_add`, `work_log_list`, `work_status`, `work_pause`, `work_resume`, `collab_status`, `collab_invite_create`, `collab_invite_accept`, `collab_pair_authorize`, `collab_pair_complete`, `collab_link_revoke`, `collab_message_send`, `collab_inbox_sync`, `collab_message_get`, `collab_task_assign`, `collab_task_accept`, `collab_status_report`.
 - **Skills from memory** — records stored in the `skills` table (`kind: "skill"`) are registered dynamically as OpenCode skills (`stayalive-memory-*`) and reloaded when memory changes.
 - **Scoped memories** — writes default to `project:<location directory>` for general memories and `session:<sessionID>` for task lists; reads default to project scopes plus `global` and current session.
 - **Legacy migration** — existing v1 databases with the generic `memories` table are migrated automatically into the human tables preserving ids, keys, tags, task items and read history.
@@ -100,6 +101,18 @@ Memories are never injected for title generation, compaction, `generate` audits 
 | `work_status` | Show worker lifecycle status/phase, focus ids, counters, automation id, budget limits, pending item/goal counts and recent journal lines. |
 | `work_pause` | Manually pause autonomous worker for this session (`pause_reason=manual: …`): removes heartbeat automation and continuation burst while keeping tasks/goals/journal; remains paused across ordinary user prompts until `work_resume`. |
 | `work_resume` | Resume manually paused or budget/blocker-paused worker: clears pause/blocker/heartbeat backoff, resets per-run budgets (`heartbeat_count`, `reflection_count`, `plan_count`, `failures`, estimated chars), optionally sets `next_step`, and lets the next idle cycle continue autonomously. |
+| `collab_status` | Show local collaboration identity public keys/nodeId, mailbox config, limits, hierarchy position/delegation budget/ancestors, authorized links, invites, message counts. |
+| `collab_invite_create` | Create signed invite token for collab mode or management parent/child mode with capabilities, delegation depth, expiry and optional target node binding. |
+| `collab_invite_accept` | Verify signed invite token manually copied from inviter; queue incoming request awaiting explicit local authorization, no link yet. |
+| `collab_pair_authorize` | Explicit approve/reject incoming request; approve narrows capabilities/depth, activates local link pinned to peer keys, returns signed response token. |
+| `collab_pair_complete` | Verify peer's signed response token against invite hash/caps/depth/cycle constraints and activate initiator link. |
+| `collab_link_revoke` | Immediately revoke active link locally; rejects further envelopes/sends. |
+| `collab_message_send` | Encrypt/sign capability-checked message over active link; mailbox delivery or manual encrypted envelope token fallback. |
+| `collab_inbox_sync` | Explicitly decrypt/verify mailbox envelopes or manual token; queues pending messages, quarantines tampered/invalid files. |
+| `collab_message_get` | Read decrypted pending message payload and optionally update status `read/processed/rejected`; no auto execute/reply. |
+| `collab_task_assign` | Management parent→child encrypted task directive requiring `task.assign`. |
+| `collab_task_accept` | Managed child explicitly accepts task directive into project-scoped local task checklist. |
+| `collab_status_report` | Managed child encrypts/sends worker/task/goal status report over authorized link requiring `status.share`. |
 
 Goals are stored like other memories with `kind: "goal"` (`status`: `active`, `paused`, `completed`, `cancelled`) via `memory_save` / `memory_update`, or created automatically by the idle audit.
 
@@ -204,6 +217,14 @@ Statuses: `[ ]`/bullet lines `pending`, `[/]` or `[~]` `in_progress`, `[x]` `com
 | `maxConsecutiveFailures` | `20` | Consecutive failed/unparseable audit/planning/reflection generation calls before pausing (1–1000). |
 | `maxRunMs` | `604800000` | Maximum wall-clock run duration in ms before pausing (60000–2592000000; default 7 days; `0` means unlimited). |
 | `maxEstimatedChars` | `50000000` | Maximum estimated prompt/output/synthetic characters per autonomous run before pausing (100000–1000000000; default about 12.5M tokens; `0` means unlimited). |
+| `collab` | `true` | Register authorized encrypted collaboration/hierarchy tools; false disables them entirely. |
+| `collabNodeName` | hostname | Display name for local collab identity (max80 chars); nodeId fingerprint is trust anchor. |
+| `collabMailboxDir` | `<db dir>/collab-mailbox` (`:memory:` → none) | Shared encrypted mailbox root (`inbox/<nodeId>`); absent means manual encrypted envelope-token exchange only. |
+| `collabMaxDepth` | `5` | Root maximum management delegation depth (0–20); managed child grant ≤ remaining budget − 1. |
+| `collabMaxMessages` | `200` | Maximum stored collab message records per node (20–2000); replay window tracked per link (1024 seqs). |
+| `collabMaxLinks` | `100` | Maximum active authorized links (1–1000). |
+| `collabInviteTtlMs` | `86400000` | Default signed invite validity ms (60000–604800000; max7 days). |
+| `collabMaxEnvelopeChars` | `131072` | Maximum encrypted envelope token chars/size bound (4096–1048576). |
 
 Numeric options are rounded and clamped to their documented range; non-numeric or missing values fall back to the default. `dbPath` values support a leading `~` / `~/` expanded to your home directory (for example `~/.local/share/opencode/stayalive/memory.db`).
 
@@ -240,7 +261,7 @@ All tables share a globally unique numeric id allocated from `memory_index(id, k
 | `memory_reads` | Per-session access history: `memory_id` → `memory_index(id)` cascade, `session_id`, `read_at`. |
 | `work_journal` | Persistent autonomous/handoff log: `session_id`, `project_scope`, `goal_id`, `task_id`, `kind`, `summary`, `details`, `next_step`, `evidence`, JSON `tags`, `created_at`; pruned to `maxJournalEntries` per project. |
 | `worker_state` | Per-session durable worker state: `project_scope`, `directory`, `status` (`active/idle/waiting_user/blocked/paused/completed`), `phase`, active goal/task ids, `cycle_count`, `stall_count`, `heartbeat_count`, `reflection_count`, `plan_count`, `tool_calls`, `failures`, `applied_updates`, `estimated_chars`, `loop_hash`, progress/wake timestamps, `lease_until`, `automation_id`, `next_wake_at`, `last_error`, `last_summary`, `next_step`, `blocker_reason`, `pause_reason`, `started_at`, `updated_at`. |
-| `meta` | Schema metadata including `schema_version` (currently `2`). |
+| `meta` | Schema metadata including `schema_version` (currently `2`) and `collab.state.v1` persisted collab identity keys/links/invites/messages. Collab private keys never leave this local row/tool outputs; DB files chmod0600 best effort. |
 
 Indexes exist on scope/pinned columns, task list status, task item ordering and read sessions. Opening an older database with the v1 generic `memories` table automatically migrates rows into the matching human tables (preserving ids, keys, tags, task checklist items and reads) and drops the legacy table.
 
@@ -264,6 +285,7 @@ src/
 ├── store.ts     SQLite MemoryStore: human tables schema, migration, CRUD/search/stats
 ├── tasks.ts     checklist parsing/rendering and item updates
 ├── audit.ts     autonomous auditor prompt builder and strict JSON decision parser
+├── collab.ts    explicit signed authorization tokens, persistent Node identities, AES-GCM/X25519 envelopes, mailbox/quarantine, collaboration links and management hierarchy enforcement
 ├── worker.ts    heartbeat/planning/reflection prompt builders, journal formatting, tool activity classifier, worker status lines
 ├── curate.ts    applies audit decisions into human tables/goals/tasks/memories
 ├── format.ts    context injection block builder and record formatting
@@ -275,6 +297,7 @@ test/
 ├── config.test.ts         option defaults, numeric parsing and clamping
 ├── format.test.ts         strict injection budget and formatting behavior
 ├── tasks.test.ts          checklist parsing/fences/CRLF/task updates
+├── collab.test.ts         signed auth/tamper/replay/crypto/mailbox/quarantine/capability/hierarchy delegation tests
 ├── audit.test.ts          JSON decision candidate extraction
 └── plugin.test.ts         hooks, injection, skills, task loop, audit/timeout, planner/reflection/journal/heartbeat/budget/recovery behavior
 ```

@@ -1,3 +1,5 @@
+import { COLLAB_CAPABILITY_CATALOG, COLLAB_MESSAGE_TYPES } from "./collab.ts"
+
 export type JsonSchema = Record<string, unknown>
 
 const kindSchema: JsonSchema = {
@@ -373,5 +375,234 @@ export const WorkResumeInput: JsonSchema = {
   additionalProperties: false,
   properties: {
     next_step: { type: "string", maxLength: 500, description: "Optional replacement concrete next step for the resumed autonomous run." },
+  },
+}
+
+const collabCapabilityItemSchema: JsonSchema = {
+  type: "string",
+  enum: [...COLLAB_CAPABILITY_CATALOG],
+  description: "Authorized interaction capability.",
+}
+
+const collabMessageTypeSchema: JsonSchema = {
+  type: "string",
+  enum: [...COLLAB_MESSAGE_TYPES],
+  description:
+    "Encrypted interaction type: message, status_request, status_report, task_assign, task_report, memory_request or memory_share.",
+}
+
+export const CollabStatusInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    include_revoked: { type: "boolean", description: "Include revoked links in the status report." },
+  },
+}
+
+export const CollabInviteCreateInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["mode"],
+  properties: {
+    mode: { type: "string", enum: ["collab", "management"], description: "Link mode: peer collaboration or hierarchical management." },
+    management_role: {
+      type: "string",
+      enum: ["parent", "child"],
+      description:
+        "Management only: 'parent' means local node becomes manager/parent of peer; 'child' means local node asks peer to become its parent manager.",
+    },
+    requested_capabilities: {
+      type: "array",
+      items: collabCapabilityItemSchema,
+      maxItems: 16,
+      description: "Capabilities local node requests to invoke on peer.",
+    },
+    offered_capabilities: {
+      type: "array",
+      items: collabCapabilityItemSchema,
+      maxItems: 16,
+      description: "Capabilities local node offers peer may invoke on local node.",
+    },
+    delegation_depth: {
+      type: "integer",
+      minimum: 0,
+      maximum: 20,
+      description:
+        "Management only: how many further management levels the child node may delegate below itself (0 = leaf cannot manage children; root/local managed node can grant at most its remaining budget minus one).",
+    },
+    expires_in_ms: {
+      type: "integer",
+      minimum: 60000,
+      maximum: 604800000,
+      description: "Invite expiry duration; defaults to configured collabInviteTtlMs.",
+    },
+    target_node_id: {
+      type: "string",
+      maxLength: 80,
+      description: "Optional target node id binding so only that node may accept this invite.",
+    },
+  },
+}
+
+export const CollabInviteAcceptInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["token"],
+  properties: {
+    token: {
+      type: "string",
+      minLength: 20,
+      maxLength: 65536,
+      description: "Signed inviter token copied out-of-band by the user. Accepting only queues a request requiring explicit local authorization.",
+    },
+  },
+}
+
+export const CollabPairAuthorizeInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["invite_id", "approve"],
+  properties: {
+    invite_id: { type: "string", minLength: 8, maxLength: 80, description: "Incoming collaboration request id awaiting local authorization." },
+    approve: {
+      type: "boolean",
+      description: "Explicit local authorization decision. Required; approval never happens automatically.",
+    },
+    approved_requested_capabilities: {
+      type: "array",
+      items: collabCapabilityItemSchema,
+      maxItems: 16,
+      description: "Subset of requested capabilities local node grants to peer.",
+    },
+    approved_offered_capabilities: {
+      type: "array",
+      items: collabCapabilityItemSchema,
+      maxItems: 16,
+      description: "Subset of offered capabilities local node accepts from peer.",
+    },
+    granted_depth: {
+      type: "integer",
+      minimum: 0,
+      maximum: 20,
+      description: "Management only: delegation depth granted to child (must be <= requested depth and <= local authority).",
+    },
+    reason: { type: "string", maxLength: 300 },
+  },
+}
+
+export const CollabPairCompleteInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["response_token"],
+  properties: {
+    response_token: {
+      type: "string",
+      minLength: 20,
+      maxLength: 65536,
+      description: "Signed authorization response token created by the peer after explicit local approval.",
+    },
+  },
+}
+
+export const CollabLinkRevokeInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["link_id"],
+  properties: {
+    link_id: { type: "string", minLength: 8, maxLength: 100 },
+    reason: { type: "string", maxLength: 300 },
+  },
+}
+
+export const CollabMessageSendInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["type", "payload"],
+  properties: {
+    link_id: { type: "string", minLength: 8, maxLength: 100, description: "Active authorized link id." },
+    peer_node_id: {
+      type: "string",
+      minLength: 8,
+      maxLength: 80,
+      description: "Alternative to link_id: choose active link by peer node id.",
+    },
+    type: collabMessageTypeSchema,
+    payload: {
+      type: "object",
+      additionalProperties: true,
+      description: "JSON payload to encrypt and sign; validated against the capability required by type.",
+    },
+  },
+}
+
+export const CollabInboxSyncInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    max_files: { type: "integer", minimum: 1, maximum: 500, description: "Maximum mailbox envelope files to decrypt/process this call." },
+    envelope_token: {
+      type: "string",
+      minLength: 20,
+      description: "Optional encrypted envelope token copied manually out-of-band; decrypt/verify and queue it in the inbox.",
+    },
+  },
+}
+
+export const CollabMessageGetInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["message_id"],
+  properties: {
+    message_id: { type: "string", minLength: 8, maxLength: 100 },
+    status: {
+      type: "string",
+      enum: ["read", "processed", "rejected"],
+      description: "Optional local inbox status update after reading.",
+    },
+    note: { type: "string", maxLength: 300 },
+  },
+}
+
+export const CollabTaskAssignInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["link_id", "title", "items"],
+  properties: {
+    link_id: { type: "string", minLength: 8, maxLength: 100 },
+    title: { type: "string", minLength: 1, maxLength: 300 },
+    goal: { type: "string", maxLength: 500 },
+    items: {
+      type: "array",
+      minItems: 1,
+      maxItems: 100,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["text"],
+        properties: {
+          text: { type: "string", minLength: 1 },
+          status: { type: "string", enum: ["pending", "in_progress", "completed", "cancelled"] },
+        },
+      },
+    },
+  },
+}
+
+export const CollabTaskAcceptInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["message_id"],
+  properties: {
+    message_id: { type: "string", minLength: 8, maxLength: 100 },
+  },
+}
+
+export const CollabStatusReportInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["link_id"],
+  properties: {
+    link_id: { type: "string", minLength: 8, maxLength: 100 },
+    note: { type: "string", maxLength: 1000 },
   },
 }

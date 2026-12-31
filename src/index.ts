@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto"
+import path from "node:path"
 import { Plugin } from "@opencode/plugin"
 import type { SessionHooks } from "@opencode/plugin/promise/session"
 import type { Context } from "@opencode/plugin/promise/plugin"
@@ -11,9 +12,22 @@ import {
   type AuditDecision,
   type AuditVerdict,
 } from "./audit.ts"
+import { CollabError, CollabService, type CollabMessageType } from "./collab.ts"
 import { applyAuditDecision } from "./curate.ts"
 import { buildMemoryInjection, formatRecords } from "./format.ts"
 import {
+  CollabInboxSyncInput,
+  CollabInviteAcceptInput,
+  CollabInviteCreateInput,
+  CollabLinkRevokeInput,
+  CollabMessageGetInput,
+  CollabMessageSendInput,
+  CollabPairAuthorizeInput,
+  CollabPairCompleteInput,
+  CollabStatusInput,
+  CollabStatusReportInput,
+  CollabTaskAcceptInput,
+  CollabTaskAssignInput,
   MemoryDeleteInput,
   MemoryListInput,
   MemoryReadInput,
@@ -102,6 +116,14 @@ export interface Config {
   readonly maxConsecutiveFailures: number
   readonly maxRunMs: number
   readonly maxEstimatedChars: number
+  readonly collab: boolean
+  readonly collabNodeName?: string
+  readonly collabMailboxDir?: string
+  readonly collabMaxDepth: number
+  readonly collabMaxMessages: number
+  readonly collabMaxLinks: number
+  readonly collabInviteTtlMs: number
+  readonly collabMaxEnvelopeChars: number
 }
 
 export function readConfig(options: Readonly<Record<string, unknown>>): Config {
@@ -128,6 +150,8 @@ export function readConfig(options: Readonly<Record<string, unknown>>): Config {
       : typeof options.database === "string" && options.database.trim() !== ""
         ? options.database.trim()
         : undefined
+  const textOption = (name: string): string | undefined =>
+    typeof options[name] === "string" && options[name].trim() !== "" ? options[name].trim() : undefined
   return {
     dbPath: pathOption,
     inject: bool("inject", true),
@@ -156,6 +180,14 @@ export function readConfig(options: Readonly<Record<string, unknown>>): Config {
     maxConsecutiveFailures: num("maxConsecutiveFailures", 20, 1, 1000),
     maxRunMs: num("maxRunMs", 604800000, 60000, 2592000000),
     maxEstimatedChars: num("maxEstimatedChars", 50000000, 100000, 1000000000),
+    collab: bool("collab", true),
+    collabNodeName: textOption("collabNodeName"),
+    collabMailboxDir: textOption("collabMailboxDir"),
+    collabMaxDepth: num("collabMaxDepth", 5, 0, 20),
+    collabMaxMessages: num("collabMaxMessages", 200, 20, 2000),
+    collabMaxLinks: num("collabMaxLinks", 100, 1, 1000),
+    collabInviteTtlMs: num("collabInviteTtlMs", 86400000, 60000, 604800000),
+    collabMaxEnvelopeChars: num("collabMaxEnvelopeChars", 131072, 4096, 1048576),
   }
 }
 
@@ -472,6 +504,27 @@ export default Plugin.define({
     const projectDirectory = ctx.location?.directory ?? process.cwd()
     const projectScope = projectScopeFor(projectDirectory)
     const readScopes = scopesForProject(projectScope)
+    const resolvedCollabMailboxDir =
+      config.collabMailboxDir ??
+      (store.path !== ":memory:" && !store.path.startsWith("file:")
+        ? path.join(path.dirname(store.path), "collab-mailbox")
+        : undefined)
+    const collabService = config.collab
+      ? new CollabService({
+          store,
+          nodeName: config.collabNodeName,
+          mailboxDir: resolvedCollabMailboxDir,
+          maxDepth: config.collabMaxDepth,
+          maxMessages: config.collabMaxMessages,
+          maxLinks: config.collabMaxLinks,
+          inviteTtlMs: config.collabInviteTtlMs,
+          maxEnvelopeChars: config.collabMaxEnvelopeChars,
+        })
+      : undefined
+    const requireCollab = (): CollabService => {
+      if (!collabService) throw new Error("collaboration is disabled by configuration (collab=false)")
+      return collabService
+    }
     const sessionScopeFor = (sessionID?: string): string => (sessionID ? `session:${sessionID}` : projectScope)
     const readScopesForSession = (sessionID?: string): string[] => {
       const scopes = [...readScopes]
@@ -1431,6 +1484,531 @@ export default Plugin.define({
           }
         },
       })
+
+      if (config.collab) {
+        const capabilityInput = (value: unknown): string[] | undefined =>
+          Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : undefined
+        const collabJournal = (
+          sessionId: string,
+          kind: string,
+          summary: string,
+          details?: Record<string, unknown>,
+          tags: readonly string[] = [],
+        ): void => {
+          logJournal(sessionId, kind, summary, {
+            details: details ? previewText(JSON.stringify(details), 1000) : undefined,
+            tags: ["collab", ...tags],
+          })
+        }
+        const collabToolError = (error: unknown): never => {
+          if (error instanceof CollabError) throw new Error(error.message)
+          throw error instanceof Error ? error : new Error(String(error))
+        }
+
+        editor.add({
+          name: "collab_status",
+          description:
+            "Show local stayAlive collaboration identity (Ed25519 signing + X25519 encryption node id), mailbox path, management hierarchy position/delegation budget, active authorized links, pending invites and encrypted message counts. Private keys are never returned.",
+          input: CollabStatusInput,
+          execute: async (rawInput): Promise<Tool.Result> => {
+            const input = (rawInput ?? {}) as Record<string, unknown>
+            try {
+              const status = requireCollab().status(asBool(input.include_revoked) === true)
+              return {
+                content: `Collaboration status:\n${JSON.stringify(status, null, 2)}`,
+                metadata: {
+                  nodeId: (status.identity as Record<string, unknown> | undefined)?.nodeId ?? null,
+                  activeLinks: status.activeLinks ?? 0,
+                },
+              }
+            } catch (error) {
+              return collabToolError(error)
+            }
+          },
+        })
+
+        editor.add({
+          name: "collab_invite_create",
+          description:
+            "Create a signed low-trust invite token for explicit human-authorization pairing. Mode='collab' creates peer collaboration; mode='management' creates hierarchical manager/child link (management_role='parent': local manages peer; 'child': local asks peer to manage local). Use delegation_depth to allow an already-managed child node to manage lower levels under its remaining grant. No network interaction or link activation occurs until the peer explicitly authorizes and returns the signed response token.",
+          input: CollabInviteCreateInput,
+          execute: async (rawInput, context): Promise<Tool.Result> => {
+            const input = (rawInput ?? {}) as Record<string, unknown>
+            const sessionId = String(context.sessionID)
+            try {
+              const mode = asString(input.mode) as "collab" | "management"
+              const roleRaw = asString(input.management_role)
+              const reqCaps = capabilityInput(input.requested_capabilities)
+              const offCaps = capabilityInput(input.offered_capabilities)
+              const depth = asNumber(input.delegation_depth)
+              const expiry = asNumber(input.expires_in_ms)
+              const invite = requireCollab().createInvite({
+                mode,
+                managementRole: roleRaw === "parent" || roleRaw === "child" ? roleRaw : undefined,
+                requestedCapabilities: reqCaps,
+                offeredCapabilities: offCaps,
+                delegationDepth: depth !== undefined ? Math.round(depth) : undefined,
+                expiresInMs: expiry !== undefined ? Math.round(expiry) : undefined,
+                targetNodeId: asString(input.target_node_id),
+              })
+              collabJournal(
+                sessionId,
+                "decision",
+                `Created ${mode} collaboration invite ${invite.inviteId}${invite.managementRole ? ` role=${invite.managementRole} depth=${invite.requestedDepth ?? 0}` : ""}`,
+                {
+                  inviteId: invite.inviteId,
+                  mode,
+                  requesting: invite.requestedCapabilities,
+                  offering: invite.offeredCapabilities,
+                  expiresAt: invite.expiresAt,
+                },
+                ["authorization", "invite-create"],
+              )
+              return {
+                content:
+                  `Created ${mode} invite ${invite.inviteId}${invite.managementRole ? ` (management_role=${invite.managementRole}, delegation_depth=${invite.requestedDepth ?? 0})` : ""}.\n` +
+                  `Requested capabilities: ${(invite.requestedCapabilities ?? []).join(", ") || "(none)"}\n` +
+                  `Offered capabilities: ${(invite.offeredCapabilities ?? []).join(", ") || "(none)"}\n` +
+                  `Expires at: ${new Date(invite.expiresAt ?? Date.now()).toISOString()}\n` +
+                  `Give this signed invite token to the target node's user through a trusted out-of-band channel; nothing is contacted or authorized automatically:\n${invite.token}`,
+                metadata: { inviteId: invite.inviteId, mode, status: invite.status },
+              }
+            } catch (error) {
+              return collabToolError(error)
+            }
+          },
+        })
+
+        editor.add({
+          name: "collab_invite_accept",
+          description:
+            "Verify a signed invite token copied manually from another node and queue it as an incoming collaboration request requiring explicit local authorization via collab_pair_authorize. Does not accept credentials on trust, open a link, or send any reply automatically.",
+          input: CollabInviteAcceptInput,
+          execute: async (rawInput, context): Promise<Tool.Result> => {
+            const input = (rawInput ?? {}) as Record<string, unknown>
+            const sessionId = String(context.sessionID)
+            try {
+              const request = requireCollab().acceptInvite(input.token)
+              collabJournal(
+                sessionId,
+                "decision",
+                `Accepted invite token ${request.inviteId} into pending local authorization queue`,
+                {
+                  inviteId: request.inviteId,
+                  mode: request.mode,
+                  peerNodeId: request.peer?.nodeId,
+                  requestedCapabilities: request.requestedCapabilities,
+                  offeredCapabilities: request.offeredCapabilities,
+                  requestedDepth: request.requestedDepth,
+                },
+                ["authorization", "invite-accept"],
+              )
+              return {
+                content:
+                  `Queued incoming ${request.mode} request ${request.inviteId} from ${request.peer?.name ?? "?"} (${request.peer?.nodeId ?? "?"}).\n` +
+                  `${JSON.stringify(request, null, 2)}\n` +
+                  `No link is active yet. Inspect it and explicitly call collab_pair_authorize with approve=true or approve=false.`,
+                metadata: { inviteId: request.inviteId, status: request.status },
+              }
+            } catch (error) {
+              return collabToolError(error)
+            }
+          },
+        })
+
+        editor.add({
+          name: "collab_pair_authorize",
+          description:
+            "Explicit local authorization decision for an incoming invite request. approve=false rejects. approve=true grants only a subset of requested/offered capabilities and delegated depth allowed by local hierarchy budget, activates the local link with pinned peer keys, and returns a signed response token that must be delivered back to the inviter out-of-band for completion.",
+          input: CollabPairAuthorizeInput,
+          execute: async (rawInput, context): Promise<Tool.Result> => {
+            const input = (rawInput ?? {}) as Record<string, unknown>
+            const sessionId = String(context.sessionID)
+            try {
+              const inviteId = asString(input.invite_id)?.trim() ?? ""
+              const approveValue = asBool(input.approve)
+              if (approveValue === undefined) throw new Error("approve boolean is required")
+              const grantedDepth = asNumber(input.granted_depth)
+              const result = requireCollab().authorizeInvite(inviteId, {
+                approve: approveValue,
+                approvedRequestedCapabilities: capabilityInput(input.approved_requested_capabilities),
+                approvedOfferedCapabilities: capabilityInput(input.approved_offered_capabilities),
+                grantedDepth: grantedDepth !== undefined ? Math.round(grantedDepth) : undefined,
+                reason: asString(input.reason),
+              })
+              collabJournal(
+                sessionId,
+                "decision",
+                `Collaboration request ${inviteId} ${approveValue ? "approved locally" : "rejected locally"}${approveValue ? ` link=${result.linkId}` : ""}`,
+                {
+                  inviteId,
+                  approve: approveValue,
+                  linkId: result.linkId,
+                  reason: result.reason,
+                },
+                ["authorization", approveValue ? "approved" : "rejected"],
+              )
+              if (!approveValue) {
+                return {
+                  content: `Rejected collaboration request ${inviteId}. No link or capabilities were granted.\n${JSON.stringify(result, null, 2)}`,
+                  metadata: { inviteId, status: result.status },
+                }
+              }
+              return {
+                content:
+                  `Approved collaboration request ${inviteId}; local link ${result.linkId} is now active.\n` +
+                  `Give this signed response token back to the inviter out-of-band so it can complete its side:\n${result.responseToken}`,
+                metadata: { inviteId, linkId: result.linkId ?? null, status: result.status },
+              }
+            } catch (error) {
+              return collabToolError(error)
+            }
+          },
+        })
+
+        editor.add({
+          name: "collab_pair_complete",
+          description:
+            "Complete an outgoing invite by verifying the peer's signed response token against the stored invitation token hash, requested capabilities, expiry and hierarchy depth/cycle constraints. Only then activates the local authorized link.",
+          input: CollabPairCompleteInput,
+          execute: async (rawInput, context): Promise<Tool.Result> => {
+            const input = (rawInput ?? {}) as Record<string, unknown>
+            const sessionId = String(context.sessionID)
+            try {
+              const result = requireCollab().completeInvite(input.response_token)
+              collabJournal(
+                sessionId,
+                "decision",
+                `Completed collaboration invite ${result.inviteId}; active link ${result.linkId}`,
+                {
+                  inviteId: result.inviteId,
+                  linkId: result.linkId,
+                  mode: result.mode,
+                  managementRole: result.managementRole,
+                  grantedDepth: result.grantedDepth,
+                },
+                ["authorization", "completed"],
+              )
+              return {
+                content: `Invitation ${result.inviteId} completed and verified. Active link: ${result.linkId}\n${JSON.stringify(result, null, 2)}`,
+                metadata: { inviteId: result.inviteId, linkId: result.linkId },
+              }
+            } catch (error) {
+              return collabToolError(error)
+            }
+          },
+        })
+
+        editor.add({
+          name: "collab_link_revoke",
+          description:
+            "Immediately revoke an active collaboration/management link locally. Revoked links reject encrypted inbound envelopes and refuse outbound sends; peer must independently revoke its local side.",
+          input: CollabLinkRevokeInput,
+          execute: async (rawInput, context): Promise<Tool.Result> => {
+            const input = (rawInput ?? {}) as Record<string, unknown>
+            const sessionId = String(context.sessionID)
+            try {
+              const linkId = asString(input.link_id)?.trim() ?? ""
+              const link = requireCollab().revokeLink(linkId, asString(input.reason))
+              collabJournal(sessionId, "decision", `Revoked collaboration link ${link.linkId}`, { linkId: link.linkId }, ["link-revoke"])
+              return {
+                content: `Revoked link ${link.linkId} locally.\n${JSON.stringify(link, null, 2)}`,
+                metadata: { linkId: link.linkId, status: link.status },
+              }
+            } catch (error) {
+              return collabToolError(error)
+            }
+          },
+        })
+
+        editor.add({
+          name: "collab_message_send",
+          description:
+            "Encrypt and sign a message over an active explicitly authorized link using ephemeral X25519 + HKDF + AES-256-GCM and Ed25519 signature. Requires the directional capability matching message type. Delivery writes an encrypted file to shared mailbox when configured, otherwise returns an encrypted envelope token for manual out-of-band transfer.",
+          input: CollabMessageSendInput,
+          execute: async (rawInput, context): Promise<Tool.Result> => {
+            const input = (rawInput ?? {}) as Record<string, unknown>
+            const sessionId = String(context.sessionID)
+            try {
+              const typeRaw = asString(input.type) ?? ""
+              const payloadRaw = input.payload
+              if (!payloadRaw || typeof payloadRaw !== "object" || Array.isArray(payloadRaw)) {
+                throw new Error("payload must be a JSON object")
+              }
+              const result = requireCollab().sendMessage({
+                linkId: asString(input.link_id),
+                peerNodeId: asString(input.peer_node_id),
+                type: typeRaw as CollabMessageType,
+                payload: payloadRaw as Record<string, unknown>,
+              })
+              collabJournal(
+                sessionId,
+                "attempt",
+                `Encrypted ${result.type} sent over link ${result.linkId} seq=${result.seq}`,
+                {
+                  messageId: result.messageId,
+                  linkId: result.linkId,
+                  peerNodeId: result.peerNodeId,
+                  seq: result.seq,
+                  type: result.type,
+                  transport: result.transport,
+                  deliveryError: result.deliveryError,
+                },
+                ["message", "encrypted-outbound"],
+              )
+              const lines = [
+                `Encrypted ${result.type} queued/sent on authorized link ${result.linkId} seq=${result.seq} message=${result.messageId} transport=${result.transport}.`,
+              ]
+              if (result.mailboxPath) lines.push(`Encrypted mailbox file: ${result.mailboxPath}`)
+              if (result.deliveryError) lines.push(`Mailbox delivery failed (${result.deliveryError}); use manual encrypted envelope token below.`)
+              if (!result.mailboxPath) lines.push(`Encrypted envelope token (copy manually to peer node):\n${result.envelopeToken}`)
+              return {
+                content: lines.join("\n"),
+                metadata: {
+                  messageId: result.messageId,
+                  linkId: result.linkId,
+                  seq: result.seq,
+                  transport: result.transport,
+                },
+              }
+            } catch (error) {
+              return collabToolError(error)
+            }
+          },
+        })
+
+        editor.add({
+          name: "collab_inbox_sync",
+          description:
+            "Explicitly decrypt and verify encrypted envelopes either from the local shared mailbox inbox directory or from an envelope token copied manually. Verifies authorized active link, pinned Ed25519 signature, X25519/AES-GCM authentication, directional capability, replay/duplicate sequence and size limits; queues messages locally as pending without executing or replying automatically.",
+          input: CollabInboxSyncInput,
+          execute: async (rawInput, context): Promise<Tool.Result> => {
+            const input = (rawInput ?? {}) as Record<string, unknown>
+            const sessionId = String(context.sessionID)
+            try {
+              const service = requireCollab()
+              const processed: unknown[] = []
+              const rejectedFiles: unknown[] = []
+              let remainingFiles = 0
+              let importedToken = false
+              if (typeof input.envelope_token === "string" && input.envelope_token.trim() !== "") {
+                processed.push(service.receiveEnvelopeToken(input.envelope_token.trim()))
+                importedToken = true
+              }
+              if (!importedToken || resolvedCollabMailboxDir) {
+                const sync = service.syncInbox({ maxFiles: asNumber(input.max_files) })
+                processed.push(...sync.processed)
+                rejectedFiles.push(...sync.rejectedFiles)
+                remainingFiles = sync.remainingFiles
+              }
+              collabJournal(
+                sessionId,
+                "note",
+                `Collaboration inbox sync processed ${processed.length} encrypted message(s), rejected/quarantined ${rejectedFiles.length}`,
+                { processedIds: processed.map((item) => (item as { messageId?: string }).messageId), rejectedFiles },
+                ["inbox-sync"],
+              )
+              return {
+                content:
+                  processed.length === 0 && rejectedFiles.length === 0
+                    ? `No new encrypted messages processed${remainingFiles > 0 ? `; ${remainingFiles} file(s) remain for next batch` : ""}.`
+                    : JSON.stringify({ processed, rejectedFiles, remainingFiles }, null, 2),
+                metadata: { processed: processed.length, rejected: rejectedFiles.length, remainingFiles },
+              }
+            } catch (error) {
+              return collabToolError(error)
+            }
+          },
+        })
+
+        editor.add({
+          name: "collab_message_get",
+          description:
+            "Read one stored encrypted-inbox message payload and optionally update its local processing status (read/processed/rejected). Reading does not reply, execute directives or modify tasks automatically.",
+          input: CollabMessageGetInput,
+          execute: async (rawInput, context): Promise<Tool.Result> => {
+            const input = (rawInput ?? {}) as Record<string, unknown>
+            const sessionId = String(context.sessionID)
+            try {
+              const messageId = asString(input.message_id)?.trim() ?? ""
+              const status = asString(input.status)
+              const note = asString(input.note)
+              const message = requireCollab().getMessage(messageId, status, note)
+              if (status !== undefined) {
+                collabJournal(sessionId, "decision", `Collaboration message ${messageId} marked ${status}`, { messageId, status }, ["message-status"])
+              }
+              return {
+                content: JSON.stringify(message, null, 2),
+                metadata: { messageId: message.messageId, status: message.status, type: message.type },
+              }
+            } catch (error) {
+              return collabToolError(error)
+            }
+          },
+        })
+
+        editor.add({
+          name: "collab_task_assign",
+          description:
+            "Management mode only: encrypt/sign a task_assign directive over an active authorized link (requires task.assign capability, normally parent manager -> managed child). Receiver must explicitly sync/read and call collab_task_accept before local tasks are created.",
+          input: CollabTaskAssignInput,
+          execute: async (rawInput, context): Promise<Tool.Result> => {
+            const input = (rawInput ?? {}) as Record<string, unknown>
+            const sessionId = String(context.sessionID)
+            try {
+              const linkId = asString(input.link_id)?.trim() ?? ""
+              const title = previewText((asString(input.title) ?? "").trim(), 300)
+              if (!title) throw new Error("title is required")
+              const itemsRaw = input.items
+              if (!Array.isArray(itemsRaw) || itemsRaw.length === 0 || itemsRaw.length > 100) {
+                throw new Error("items must contain 1 to 100 task items")
+              }
+              const items = itemsRaw.map((raw) => {
+                if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("item must be an object")
+                const item = raw as Record<string, unknown>
+                const text = previewText((asString(item.text) ?? "").trim(), 1000)
+                if (!text) throw new Error("item text is required")
+                const status = asTaskStatus(item.status)
+                return status ? { text, status } : { text, status: "pending" as const }
+              })
+              const service = requireCollab()
+              const link = service.listLinks(false).find((item) => item.linkId === linkId)
+              if (!link || link.status !== "active") throw new Error("active authorized link not found")
+              if (link.mode !== "management" || link.localRole !== "parent") {
+                throw new Error("task directives require an active management link where local node is parent")
+              }
+              const result = service.sendMessage({
+                linkId,
+                type: "task_assign",
+                payload: { title, goal: asString(input.goal) ?? null, items },
+              })
+              collabJournal(
+                sessionId,
+                "attempt",
+                `Encrypted task_assign "${title}" (${items.length} item(s)) sent over link ${linkId}`,
+                { messageId: result.messageId, linkId, peerNodeId: result.peerNodeId, seq: result.seq, transport: result.transport },
+                ["management", "task-assign"],
+              )
+              const lines = [
+                `Encrypted task directive message ${result.messageId} seq=${result.seq} sent over link ${linkId} transport=${result.transport}.`,
+              ]
+              if (result.mailboxPath) lines.push(`Encrypted mailbox file: ${result.mailboxPath}`)
+              if (!result.mailboxPath) lines.push(`Encrypted envelope token:\n${result.envelopeToken}`)
+              return {
+                content: lines.join("\n"),
+                metadata: { messageId: result.messageId, linkId, seq: result.seq, transport: result.transport },
+              }
+            } catch (error) {
+              return collabToolError(error)
+            }
+          },
+        })
+
+        editor.add({
+          name: "collab_task_accept",
+          description:
+            "Explicitly accept an already-synced inbound encrypted task_assign directive from an authorized parent manager link (local role=child, task.assign capability granted), creating a local project-scoped task checklist with unique collab key and marking the message processed. Never runs automatically.",
+          input: CollabTaskAcceptInput,
+          execute: async (rawInput, context): Promise<Tool.Result> => {
+            const input = (rawInput ?? {}) as Record<string, unknown>
+            const sessionId = String(context.sessionID)
+            try {
+              const messageId = asString(input.message_id)?.trim() ?? ""
+              const service = requireCollab()
+              const auth = service.authorizeTaskAcceptance(messageId)
+              const payload = auth.message.payload ?? {}
+              const title = previewText((asString(payload.title) ?? "").trim(), 300) || `Collaborative task ${messageId}`
+              const rawItems = Array.isArray(payload.items) ? payload.items.slice(0, 100) : []
+              const parsedDrafts = asTaskDrafts(rawItems)
+              if (!parsedDrafts || parsedDrafts.length === 0) throw new Error("task_assign payload contains no valid items")
+              const drafts = parsedDrafts.map((draft) => ({ ...draft, text: previewText(draft.text.trim(), 1000) }))
+              const key = `task/collab/${auth.message.messageId}`
+              const existing = store.getByKey(key)
+              if (existing && existing.kind !== "task") throw new Error(`key collision for ${key}`)
+              const content = renderTaskContent(drafts)
+              const record = store.upsert({
+                kind: "task",
+                key,
+                title,
+                goal: asString(payload.goal) ?? auth.message.peerNodeId,
+                description: `Accepted encrypted management directive ${messageId} from ${auth.message.peerNodeId}`,
+                content,
+                scope: projectScope,
+                tags: ["collab", "management", `peer:${auth.message.peerNodeId}`],
+                importance: 4,
+                status: "active",
+                source: "audit",
+              })
+              service.getMessage(messageId, "processed", `accepted as task memory #${record.id} key=${key}`)
+              collabJournal(
+                sessionId,
+                "decision",
+                `Accepted encrypted task directive ${messageId} into local task ${key}`,
+                { messageId, peerNodeId: auth.message.peerNodeId, taskId: record.id, key, items: drafts.length },
+                ["management", "task-accept"],
+              )
+              return {
+                content:
+                  `Accepted encrypted directive ${messageId} from parent ${auth.message.peerNodeId}.\n` +
+                  `Created task memory #${record.id} key=${key} title="${title}" with ${drafts.length} item(s).\n${content}`,
+                metadata: { messageId, taskId: record.id, key },
+              }
+            } catch (error) {
+              return collabToolError(error)
+            }
+          },
+        })
+
+        editor.add({
+          name: "collab_status_report",
+          description:
+            "Encrypt and send a concise status_report of local autonomous worker state and pending task/goal counts over an authorized link requiring status.share capability (normally managed child -> parent manager).",
+          input: CollabStatusReportInput,
+          execute: async (rawInput, context): Promise<Tool.Result> => {
+            const input = (rawInput ?? {}) as Record<string, unknown>
+            const sessionId = String(context.sessionID)
+            try {
+              const linkId = asString(input.link_id)?.trim() ?? ""
+              const worker = store.getWorkerState(sessionId)
+              const blocks = pendingTaskBlocks(sessionId)
+              const goals = activeGoalRecords(sessionId)
+              const payload = {
+                generated_at: Date.now(),
+                worker_status: worker?.status ?? null,
+                worker_phase: worker?.phase ?? null,
+                heartbeat_count: worker?.heartbeat_count ?? 0,
+                reflection_count: worker?.reflection_count ?? 0,
+                failures: worker?.failures ?? 0,
+                next_step: worker?.next_step ? previewText(worker.next_step, 300) : null,
+                pending_items: blocks.reduce((total, block) => total + block.items.length, 0),
+                pending_task_lists: blocks.length,
+                active_goals: goals.length,
+                status_lines: workerStatusLines(worker).map((line) => previewText(line, 400)),
+                note: asString(input.note) ? previewText((asString(input.note) ?? "").trim(), 1000) : null,
+              }
+              const result = requireCollab().sendMessage({ linkId, type: "status_report", payload })
+              collabJournal(
+                sessionId,
+                "attempt",
+                `Encrypted status_report sent over link ${linkId} seq=${result.seq}`,
+                { messageId: result.messageId, linkId, seq: result.seq, transport: result.transport },
+                ["message", "status-report"],
+              )
+              const lines = [
+                `Encrypted status_report message ${result.messageId} seq=${result.seq} sent on link ${linkId} transport=${result.transport}.`,
+              ]
+              if (result.mailboxPath) lines.push(`Encrypted mailbox file: ${result.mailboxPath}`)
+              if (!result.mailboxPath) lines.push(`Encrypted envelope token:\n${result.envelopeToken}`)
+              return {
+                content: lines.join("\n"),
+                metadata: { messageId: result.messageId, linkId, seq: result.seq, transport: result.transport },
+              }
+            } catch (error) {
+              return collabToolError(error)
+            }
+          },
+        })
+      }
     })
 
     if (config.skills) {

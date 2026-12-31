@@ -1719,6 +1719,22 @@ export class MemoryStore {
     return facade
   }
 
+  getMeta(key: string): string | undefined {
+    const db = this.connection()
+    const row = this.queryGet(db, "SELECT value FROM meta WHERE key = ?", key)
+    return typeof row?.value === "string" ? row.value : undefined
+  }
+
+  setMeta(key: string, value: string): void {
+    const db = this.connection()
+    this.execute(
+      db,
+      "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      key,
+      value,
+    )
+  }
+
   getById(id: number): MemoryRecord | undefined {
     const record = this.getFull(id)
     return record ? this.toFacade({ ...record }) : undefined

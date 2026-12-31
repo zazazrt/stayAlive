@@ -30,6 +30,14 @@ const DEFAULTS = {
   maxConsecutiveFailures: 20,
   maxRunMs: 604800000,
   maxEstimatedChars: 50000000,
+  collab: true,
+  collabNodeName: undefined,
+  collabMailboxDir: undefined,
+  collabMaxDepth: 5,
+  collabMaxMessages: 200,
+  collabMaxLinks: 100,
+  collabInviteTtlMs: 86400000,
+  collabMaxEnvelopeChars: 131072,
 }
 
 test("readConfig returns all defaults for empty options", () => {

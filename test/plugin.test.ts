@@ -144,6 +144,18 @@ test("plugin registers tools, command and injects memories into context", async 
       "work_status",
       "work_pause",
       "work_resume",
+      "collab_status",
+      "collab_invite_create",
+      "collab_invite_accept",
+      "collab_pair_authorize",
+      "collab_pair_complete",
+      "collab_link_revoke",
+      "collab_message_send",
+      "collab_inbox_sync",
+      "collab_message_get",
+      "collab_task_assign",
+      "collab_task_accept",
+      "collab_status_report",
     ],
   )
   assert.equal(h.commands.length, 1)
@@ -1842,5 +1854,214 @@ test("journal query supports Unicode case folding outside SQLite ASCII LIKE", as
   const lower = await h.tool("work_log_list").execute({ query: "привет мир", limit: 10 }, { sessionID: "ses_junicode" })
   assert.match(String(lower.content), /Work journal entries: 1/)
   assert.match(String(lower.content), /проверка Unicode/)
+  await cleanup?.()
+})
+
+test("collaboration tools enforce mutual signed authorization, encrypted mailbox messaging and hierarchical task assignment", async () => {
+  const { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync } = await import("node:fs")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const dir = mkdtempSync(join(tmpdir(), "stayalive-collab-tools-"))
+  const mailboxDir = join(dir, "mailbox")
+  const rootH = harness({ collabNodeName: "Root Node", collabMailboxDir: mailboxDir, collabMaxDepth: 4, collabMaxEnvelopeChars: 65536 })
+  const childH = harness({ collabNodeName: "Child Node", collabMailboxDir: mailboxDir, collabMaxDepth: 4, collabMaxEnvelopeChars: 65536 })
+  const leafH = harness({ collabNodeName: "Leaf Node", collabMailboxDir: mailboxDir, collabMaxDepth: 4, collabMaxEnvelopeChars: 65536 })
+  const cleanupRoot = await plugin.setup(rootH.ctx)
+  const cleanupChild = await plugin.setup(childH.ctx)
+  const cleanupLeaf = await plugin.setup(leafH.ctx)
+  try {
+    const rootStatusRaw = await rootH.tool("collab_status").execute({}, { sessionID: "ses_root" })
+    const childStatusRaw = await childH.tool("collab_status").execute({}, { sessionID: "ses_child" })
+    const leafStatusRaw = await leafH.tool("collab_status").execute({}, { sessionID: "ses_leaf" })
+    const rootId = String(rootStatusRaw.metadata?.nodeId ?? "")
+    const childId = String(childStatusRaw.metadata?.nodeId ?? "")
+    const leafId = String(leafStatusRaw.metadata?.nodeId ?? "")
+    assert.match(rootId, /^node_/)
+    assert.notEqual(rootId, childId)
+    assert.notEqual(childId, leafId)
+    assert.doesNotMatch(String(rootStatusRaw.content), /signingPrivate|encryptionPrivate/)
+
+    // Step 1: root creates signed invite bound to child; child accepts into pending queue but no link exists yet.
+    const inviteRes = await rootH.tool("collab_invite_create").execute(
+      { mode: "management", management_role: "parent", delegation_depth: 2, target_node_id: childId },
+      { sessionID: "ses_root" },
+    )
+    const inviteToken = String(inviteRes.content).match(/sac1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/)![0]
+    assert.match(String(inviteRes.content), /nothing is contacted or authorized automatically/i)
+    const refusedBeforeInvite = await childH.tool("collab_message_send").execute(
+      { peer_node_id: rootId, type: "message", payload: { text: "should fail" } },
+      { sessionID: "ses_child" },
+    ).catch((error: unknown) => ({ content: `ERR ${String(error)}` }))
+    assert.match(String(refusedBeforeInvite.content), /ERR|active authorized link not found/)
+
+    const acceptRes = await childH.tool("collab_invite_accept").execute({ token: inviteToken }, { sessionID: "ses_child" })
+    const inviteId = String(acceptRes.metadata?.inviteId ?? "")
+    assert.match(String(acceptRes.content), /awaiting_local_authorization/)
+    assert.match(String(acceptRes.content), /No link is active yet/)
+    let childStatus = await childH.tool("collab_status").execute({}, { sessionID: "ses_child" })
+    assert.equal(childStatus.metadata?.activeLinks, 0)
+
+    // Step 2: child explicitly authorizes capabilities/depth and returns signed response token.
+    const authorizeRes = await childH.tool("collab_pair_authorize").execute(
+      {
+        invite_id: inviteId,
+        approve: true,
+        approved_requested_capabilities: ["message.send", "status.read", "task.assign"],
+        approved_offered_capabilities: ["message.send", "status.share", "task.report"],
+        granted_depth: 2,
+      },
+      { sessionID: "ses_child" },
+    )
+    const responseToken = String(authorizeRes.content).match(/sac1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/)![0]
+    const rootChildLinkId = String(authorizeRes.metadata?.linkId ?? "")
+    assert.match(rootChildLinkId, /^link_/)
+    childStatus = await childH.tool("collab_status").execute({}, { sessionID: "ses_child" })
+    assert.equal(childStatus.metadata?.activeLinks, 1)
+    const rootBeforeComplete = await rootH.tool("collab_status").execute({}, { sessionID: "ses_root" })
+    assert.equal(rootBeforeComplete.metadata?.activeLinks, 0, "initiator inactive until signed response verification")
+
+    // Any capability escalation is rejected.
+    const secondInvite = await rootH.tool("collab_invite_create").execute(
+      { mode: "collab", requested_capabilities: ["message.send"] },
+      { sessionID: "ses_root" },
+    )
+    const secondToken = String(secondInvite.content).match(/sac1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/)![0]
+    const secondPending = await leafH.tool("collab_invite_accept").execute({ token: secondToken }, { sessionID: "ses_leaf" })
+    const escalate = await leafH.tool("collab_pair_authorize").execute(
+      { invite_id: secondPending.metadata?.inviteId, approve: false },
+      { sessionID: "ses_leaf" },
+    )
+    assert.match(String(escalate.content), /Rejected collaboration request/)
+    const rejectEscalate = await leafH.tool("collab_pair_authorize").execute(
+      { invite_id: secondPending.metadata?.inviteId, approve: true },
+      { sessionID: "ses_leaf" },
+    ).catch((error: unknown) => ({ content: `ERR ${String(error)}` }))
+    assert.match(String(rejectEscalate.content), /ERR|not awaiting authorization/)
+
+    // Step 3: root completes its side and authenticates encrypted task directive.
+    const completeRes = await rootH.tool("collab_pair_complete").execute({ response_token: responseToken }, { sessionID: "ses_root" })
+    assert.equal(String(completeRes.metadata?.linkId), rootChildLinkId)
+    let rootStatus = await rootH.tool("collab_status").execute({}, { sessionID: "ses_root" })
+    assert.equal(rootStatus.metadata?.activeLinks, 1)
+    assert.match(String(rootStatus.content), /"localRole": "parent"/)
+    assert.match(String(rootStatus.content), /"hasParent": false/)
+    assert.match(String(rootStatus.content), /"delegationBudgetRemaining": 4/)
+
+    const assignRes = await rootH.tool("collab_task_assign").execute(
+      {
+        link_id: rootChildLinkId,
+        title: "Encrypted secure directive TOP_SECRET_TITLE",
+        goal: "goal/collab-secure",
+        items: [
+          { text: "Verify encrypted directive chain", status: "pending" },
+          { text: "Run secure regression tests", status: "pending" },
+        ],
+      },
+      { sessionID: "ses_root" },
+    )
+    const directiveId = String(assignRes.metadata?.messageId ?? "")
+    assert.match(String(assignRes.content), /Encrypted mailbox file:/)
+    assert.equal(assignRes.metadata?.transport, "mailbox")
+    const inboxDir = join(mailboxDir, "inbox", childId)
+    const encryptedFiles = readdirSync(inboxDir).filter((name) => name.endsWith(".sac"))
+    assert.equal(encryptedFiles.length, 1)
+    const rawEncrypted = readFileSync(join(inboxDir, encryptedFiles[0]), "utf8")
+    assert.match(rawEncrypted, /^sae1\./)
+    assert.ok(!rawEncrypted.includes("TOP_SECRET_TITLE"))
+    assert.ok(!rawEncrypted.includes("Verify encrypted directive chain"))
+
+    const syncChild = await childH.tool("collab_inbox_sync").execute({}, { sessionID: "ses_child" })
+    assert.equal(syncChild.metadata?.processed, 1)
+    const fetched = await childH.tool("collab_message_get").execute({ message_id: directiveId }, { sessionID: "ses_child" })
+    assert.match(String(fetched.content), /TOP_SECRET_TITLE/)
+    assert.match(String(fetched.content), /"status": "pending"/)
+    // Reading alone must not create local tasks.
+    const beforeAcceptTasks = await childH.tool("task_list").execute({}, { sessionID: "ses_child" })
+    assert.doesNotMatch(String(beforeAcceptTasks.content), /Encrypted secure directive TOP_SECRET_TITLE/)
+
+    const acceptTaskRes = await childH.tool("collab_task_accept").execute({ message_id: directiveId }, { sessionID: "ses_child" })
+    assert.match(String(acceptTaskRes.content), /Accepted encrypted directive/)
+    const childTasks = await childH.tool("task_list").execute({}, { sessionID: "ses_child" })
+    assert.match(String(childTasks.content), /Encrypted secure directive TOP_SECRET_TITLE/)
+    assert.match(String(childTasks.content), /Verify encrypted directive chain/)
+
+    // Child can manage next level under its granted depth: child -> leaf depth 1 is allowed.
+    const childInviteRes = await childH.tool("collab_invite_create").execute(
+      { mode: "management", management_role: "parent", delegation_depth: 1, target_node_id: leafId },
+      { sessionID: "ses_child" },
+    )
+    const childInviteToken = String(childInviteRes.content).match(/sac1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/)![0]
+    const leafAccept = await leafH.tool("collab_invite_accept").execute({ token: childInviteToken }, { sessionID: "ses_leaf" })
+    const leafAuth = await leafH.tool("collab_pair_authorize").execute(
+      { invite_id: leafAccept.metadata?.inviteId, approve: true, granted_depth: 1 },
+      { sessionID: "ses_leaf" },
+    )
+    const leafRespToken = String(leafAuth.content).match(/sac1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/)![0]
+    const leafLinkId = String(leafAuth.metadata?.linkId ?? "")
+    await childH.tool("collab_pair_complete").execute({ response_token: leafRespToken }, { sessionID: "ses_child" })
+    const childStatusAfterLeaf = await childH.tool("collab_status").execute({}, { sessionID: "ses_child" })
+    assert.equal(childStatusAfterLeaf.metadata?.activeLinks, 2)
+    assert.match(String(childStatusAfterLeaf.content), /"delegationBudgetRemaining": 2/)
+    const leafAssign = await childH.tool("collab_task_assign").execute(
+      { link_id: leafLinkId, title: "Child-to-leaf directive", items: [{ text: "Leaf secure work", status: "pending" }] },
+      { sessionID: "ses_child" },
+    )
+    assert.equal(leafAssign.metadata?.transport, "mailbox")
+    const leafSync = await leafH.tool("collab_inbox_sync").execute({}, { sessionID: "ses_leaf" })
+    assert.equal(leafSync.metadata?.processed, 1)
+    await leafH.tool("collab_task_accept").execute({ message_id: leafAssign.metadata?.messageId }, { sessionID: "ses_leaf" })
+    const leafTasks = await leafH.tool("task_list").execute({}, { sessionID: "ses_leaf" })
+    assert.match(String(leafTasks.content), /Child-to-leaf directive/)
+
+    // Generic encrypted message capability + child status report upward.
+    const messageRes = await rootH.tool("collab_message_send").execute(
+      { link_id: rootChildLinkId, type: "status_request", payload: { request_id: "req-1", note: "report status" } },
+      { sessionID: "ses_root" },
+    )
+    const requestMessageId = String(messageRes.metadata?.messageId ?? "")
+    await childH.tool("collab_inbox_sync").execute({}, { sessionID: "ses_child" })
+    const requestGet = await childH.tool("collab_message_get").execute({ message_id: requestMessageId }, { sessionID: "ses_child" })
+    assert.match(String(requestGet.content), /report status/)
+
+    const reportRes = await childH.tool("collab_status_report").execute(
+      { link_id: rootChildLinkId, note: "child heartbeat status" },
+      { sessionID: "ses_child" },
+    )
+    assert.equal(reportRes.metadata?.transport, "mailbox")
+    const rootSync = await rootH.tool("collab_inbox_sync").execute({}, { sessionID: "ses_root" })
+    assert.equal(rootSync.metadata?.processed, 1)
+    const reportGet = await rootH.tool("collab_message_get").execute({ message_id: reportRes.metadata?.messageId }, { sessionID: "ses_root" })
+    assert.match(String(reportGet.content), /status_report/)
+    assert.match(String(reportGet.content), /child heartbeat status/)
+
+    // Child cannot send task.assign upward; only parent role may use collab_task_assign.
+    const upward = await childH.tool("collab_task_assign").execute(
+      { link_id: rootChildLinkId, title: "upward assignment should fail", items: [{ text: "x", status: "pending" }] },
+      { sessionID: "ses_child" },
+    ).catch((error: unknown) => ({ content: `ERR ${String(error)}` }))
+    assert.match(String(upward.content), /ERR.*management link where local node is parent/)
+
+    // Authorization tokens never leak into work journal entries.
+    const rootJournal = await rootH.tool("work_log_list").execute({ query: "sac1.", limit: 50 }, { sessionID: "ses_root" })
+    assert.match(String(rootJournal.content), /Work journal entries: 0/)
+    const rootJournalAuth = await rootH.tool("work_log_list").execute({ query: "collab", limit: 50 }, { sessionID: "ses_root" })
+    assert.match(String(rootJournalAuth.content), /Created management collaboration invite/)
+    assert.match(String(rootJournalAuth.content), /Completed collaboration invite/)
+    const rootJournalSent = await rootH.tool("work_log_list").execute({ query: "Encrypted status_request", limit: 50 }, { sessionID: "ses_root" })
+    assert.match(String(rootJournalSent.content), /Encrypted status_request sent/)
+  } finally {
+    await cleanupRoot?.()
+    await cleanupChild?.()
+    await cleanupLeaf?.()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("collab=false disables collaboration tools without affecting local memory tools", async () => {
+  const h = harness({ collab: false })
+  const cleanup = await plugin.setup(h.ctx)
+  const names = h.tools.map((tool) => tool.name)
+  assert.equal(names.includes("memory_save"), true)
+  assert.equal(names.some((name) => name.startsWith("collab_")), false)
   await cleanup?.()
 })
