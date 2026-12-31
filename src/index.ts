@@ -2693,9 +2693,8 @@ export default Plugin.define({
             resolve(undefined)
           }
         }, config.curateTimeoutMs)
-        if (typeof (timerId as { unref?: () => void }).unref === "function") {
-          ;(timerId as { unref: () => void }).unref()
-        }
+        // Keep this timeout timer referenced while the awaited generation is pending; unref() lets standalone Node
+        // workers/tests exit before timeout resolution and can strand awaiting hooks without an abort/fallback.
       })
       let text: string | undefined
       try {
