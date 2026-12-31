@@ -44,7 +44,7 @@ opencode plugin add 'git+https://github.com/zazazrt/stayAlive.git'
 
 ### Offline install (v0.0.1 release)
 
-Download the offline archive from the GitHub Release (or the `release/v0.0.1` directory in this repository's tag), extract and run the installer — no network/npm install is required at runtime:
+Download the offline archive from the GitHub Release assets, extract and run the installer — no network/npm install is required at runtime:
 
 ```sh
 tar -xzf stayAlive-v0.0.1-offline.tar.gz

@@ -793,6 +793,36 @@ export interface WorkerState {
 
 export type WorkerStatePatch = Partial<Omit<WorkerState, "session_id">>
 
+const SQLITE_BUSY_RETRY_DEADLINE_MS = 10000
+const sqliteRetryWaitCell = new Int32Array(new SharedArrayBuffer(4))
+
+function isSqliteBusyError(error: unknown): boolean {
+  const text = error instanceof Error ? `${error.name} ${error.message}` : String(error)
+  return /SQLITE_BUSY|SQLITE_LOCKED|database is locked|database table is locked/i.test(text)
+}
+
+function retryWaitSync(ms: number): void {
+  if (ms <= 0) return
+  Atomics.wait(sqliteRetryWaitCell, 0, 0, ms)
+}
+
+function beginImmediateWithRetry(db: SqliteDatabase): void {
+  const acquiredAt = Date.now()
+  let busyAttempt = 0
+  for (;;) {
+    try {
+      db.exec("BEGIN IMMEDIATE")
+      return
+    } catch (error) {
+      if (!isSqliteBusyError(error) || Date.now() - acquiredAt >= SQLITE_BUSY_RETRY_DEADLINE_MS) throw error
+      busyAttempt += 1
+      // Randomized bounded backoff yields writer fairness across processes without long synchronized SQLite sleeps.
+      const ceilingMs = Math.min(80, 2 + busyAttempt * busyAttempt * 2)
+      retryWaitSync(Math.floor(Math.random() * ceilingMs) + 1)
+    }
+  }
+}
+
 export class MemoryStore {
   readonly path: string
   private db: SqliteDatabase | undefined
@@ -816,7 +846,8 @@ export class MemoryStore {
     if (!isMemory) mkdirSync(path.dirname(this.path), { recursive: true })
     const db = new sqlite.DatabaseSync(this.path)
     try {
-      db.exec("PRAGMA busy_timeout = 10000")
+      // Short native wait wakes quickly when a writer releases; explicit jittered retry below handles longer contention tails.
+      db.exec("PRAGMA busy_timeout = 50")
       db.exec("PRAGMA foreign_keys = ON")
       db.exec("PRAGMA temp_store = MEMORY")
       db.exec("PRAGMA cache_size = -8192")
@@ -829,7 +860,7 @@ export class MemoryStore {
       }
       // Existing up-to-date databases skip DDL and avoid taking a write lock on every process/session open.
       if (!schemaReady(db)) {
-        db.exec("BEGIN IMMEDIATE")
+        beginImmediateWithRetry(db)
         try {
           db.exec(CREATE_META)
           db.exec(CREATE_CORE_SCHEMA)
@@ -906,7 +937,7 @@ export class MemoryStore {
         this.transactionDepth -= 1
       }
     }
-    db.exec("BEGIN IMMEDIATE")
+    beginImmediateWithRetry(db)
     this.transactionDepth = 1
     try {
       const result = fn()
@@ -1770,13 +1801,15 @@ export class MemoryStore {
   }
 
   setMeta(key: string, value: string): void {
-    const db = this.connection()
-    this.execute(
-      db,
-      "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-      key,
-      value,
-    )
+    this.withTransaction(() => {
+      const db = this.connection()
+      this.execute(
+        db,
+        "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        key,
+        value,
+      )
+    })
   }
 
   getById(id: number): MemoryRecord | undefined {
@@ -1822,18 +1855,20 @@ export class MemoryStore {
   }
 
   delete(id?: number, key?: string): boolean {
-    const db = this.connection()
-    if (id !== undefined) {
-      const result = this.execute(db, "DELETE FROM memory_index WHERE id = ?", id)
-      return Number(result.changes ?? 0) > 0
-    }
-    if (key !== undefined) {
-      const normalized = normalizeKey(key)
-      if (!normalized) return false
-      const result = this.execute(db, "DELETE FROM memory_index WHERE key = ?", normalized)
-      return Number(result.changes ?? 0) > 0
-    }
-    return false
+    return this.withTransaction(() => {
+      const db = this.connection()
+      if (id !== undefined) {
+        const result = this.execute(db, "DELETE FROM memory_index WHERE id = ?", id)
+        return Number(result.changes ?? 0) > 0
+      }
+      if (key !== undefined) {
+        const normalized = normalizeKey(key)
+        if (!normalized) return false
+        const result = this.execute(db, "DELETE FROM memory_index WHERE key = ?", normalized)
+        return Number(result.changes ?? 0) > 0
+      }
+      return false
+    })
   }
 
   markRead(id: number, sessionId?: string): MemoryRecord | undefined {
@@ -2382,10 +2417,12 @@ export class MemoryStore {
   }
 
   clear(): number {
-    const db = this.connection()
-    const count = Number(this.queryGet(db, "SELECT COUNT(*) AS n FROM memory_index")?.n ?? 0)
-    db.exec("DELETE FROM memory_index")
-    return count
+    return this.withTransaction(() => {
+      const db = this.connection()
+      const count = Number(this.queryGet(db, "SELECT COUNT(*) AS n FROM memory_index")?.n ?? 0)
+      db.exec("DELETE FROM memory_index")
+      return count
+    })
   }
 }
 
