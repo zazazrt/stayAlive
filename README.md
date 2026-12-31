@@ -42,6 +42,32 @@ Or remove the local `./` entry and install from Git:
 opencode plugin add 'git+https://github.com/zazazrt/stayAlive.git'
 ```
 
+### Offline install (v0.0.1 release)
+
+Download the offline archive from the GitHub Release (or the `release/v0.0.1` directory in this repository's tag), extract and run the installer — no network/npm install is required at runtime:
+
+```sh
+tar -xzf stayAlive-v0.0.1-offline.tar.gz
+cd stayAlive-v0.0.1-offline
+./install-offline.sh "$HOME/.local/share/opencode/stayAlive-v0.0.1"
+```
+
+Then point `plugins` at the absolute installed directory in `opencode.jsonc`:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "/ABS/PATH/.local/share/opencode/stayAlive-v0.0.1",
+      "options": {}
+    }
+  ]
+}
+```
+
+See [`docs/OFFLINE_INSTALL.md`](docs/OFFLINE_INSTALL.md) for zip/npm tarball variants and verification checklist.
+
 With options:
 
 ```jsonc
@@ -271,7 +297,7 @@ All tables share a globally unique numeric id allocated from `memory_index(id, k
 
 Indexes exist on scope/pinned columns, task list status, task item ordering and read sessions. Opening an older database with the v1 generic `memories` table automatically migrates rows into the matching human tables (preserving ids, keys, tags, task checklist items and reads) and drops the legacy table.
 
-SQLite access uses Node's built-in `node:sqlite` (`DatabaseSync`), with `better-sqlite3` as a fallback if installed. Task-list reads batch-hydrate all checklist items with one child query rather than one query per task list row; worker idle processing reuses pre-audit scans when no generation decision changed state.
+SQLite access uses Node's built-in `node:sqlite` (`DatabaseSync`), with `better-sqlite3` as a fallback if installed. WAL mode uses `synchronous=NORMAL`, `busy_timeout=10000`, memory temp store and bounded page cache; existing up-to-date databases skip schema DDL/write locks on open. Multi-statement memory/task/journal/worker/collab mutations run under re-entrant `BEGIN IMMEDIATE` transactions so concurrent agent sessions/processes sharing one DB cannot lose updates or create duplicate keys; collab state cache invalidates by raw SQLite metadata and cryptographic/mailbox I/O happens outside short write locks. Task-list reads batch-hydrate all checklist items with one child query rather than one query per task list row; worker idle processing reuses pre-audit scans when no generation decision changed state.
 
 ## Development
 

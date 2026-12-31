@@ -405,6 +405,19 @@ function tableExists(db: SqliteDatabase, name: string): boolean {
   return Boolean(row)
 }
 
+function schemaReady(db: SqliteDatabase): boolean {
+  try {
+    if (!tableExists(db, "meta") || !tableExists(db, "worker_state") || !tableExists(db, "work_journal")) return false
+    if (!tableExists(db, "task_lists") || !tableExists(db, "task_items")) return false
+    const row = db.prepare("SELECT value FROM meta WHERE key = ?").get("schema_version")
+    if (!row || Number(String(row.value ?? "0")) < SCHEMA_VERSION) return false
+    // Legacy migration must still run if an old monolithic memories table survives.
+    return !tableExists(db, "memories")
+  } catch {
+    return false
+  }
+}
+
 const CREATE_META = `
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
@@ -784,6 +797,7 @@ export class MemoryStore {
   readonly path: string
   private db: SqliteDatabase | undefined
   private statements: Map<string, SqliteStatement> = new Map()
+  private transactionDepth = 0
 
   constructor(databasePath?: string) {
     this.path = databasePath && databasePath.length > 0 ? this.resolvePath(databasePath) : defaultDatabasePath()
@@ -802,36 +816,42 @@ export class MemoryStore {
     if (!isMemory) mkdirSync(path.dirname(this.path), { recursive: true })
     const db = new sqlite.DatabaseSync(this.path)
     try {
-      db.exec("PRAGMA busy_timeout = 5000")
+      db.exec("PRAGMA busy_timeout = 10000")
       db.exec("PRAGMA foreign_keys = ON")
+      db.exec("PRAGMA temp_store = MEMORY")
+      db.exec("PRAGMA cache_size = -8192")
       if (!isMemory) {
         db.exec("PRAGMA journal_mode = WAL")
         // WAL + synchronous=NORMAL keeps commits durable against process crashes while avoiding an fsync per write,
         // which is dramatically faster on NAS/overlay filesystems where stayAlive databases often live.
         db.exec("PRAGMA synchronous = NORMAL")
+        db.exec("PRAGMA wal_autocheckpoint = 1000")
       }
-      db.exec("BEGIN IMMEDIATE")
-      try {
-        db.exec(CREATE_META)
-        db.exec(CREATE_CORE_SCHEMA)
-        this.migrateLegacy(db)
-        db.exec(CREATE_READS_SCHEMA)
-        db.exec(CREATE_WORKER_SCHEMA)
-        const current = db.prepare("SELECT value FROM meta WHERE key = ?").get("schema_version")
-        const version = current ? Number(String(current.value ?? "0")) : 0
-        if (!current || version < SCHEMA_VERSION) {
-          db.prepare(
-            "INSERT INTO meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-          ).run(String(SCHEMA_VERSION))
-        }
-        db.exec("COMMIT")
-      } catch (error) {
+      // Existing up-to-date databases skip DDL and avoid taking a write lock on every process/session open.
+      if (!schemaReady(db)) {
+        db.exec("BEGIN IMMEDIATE")
         try {
-          db.exec("ROLLBACK")
-        } catch {
-          // ignore rollback failures during failed initialization
+          db.exec(CREATE_META)
+          db.exec(CREATE_CORE_SCHEMA)
+          this.migrateLegacy(db)
+          db.exec(CREATE_READS_SCHEMA)
+          db.exec(CREATE_WORKER_SCHEMA)
+          const current = db.prepare("SELECT value FROM meta WHERE key = ?").get("schema_version")
+          const version = current ? Number(String(current.value ?? "0")) : 0
+          if (!current || version < SCHEMA_VERSION) {
+            db.prepare(
+              "INSERT INTO meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            ).run(String(SCHEMA_VERSION))
+          }
+          db.exec("COMMIT")
+        } catch (error) {
+          try {
+            db.exec("ROLLBACK")
+          } catch {
+            // ignore rollback failures during failed initialization
+          }
+          throw error
         }
-        throw error
       }
     } catch (error) {
       try {
@@ -871,9 +891,23 @@ export class MemoryStore {
     return this.cachedStatement(db, sql).run(...params)
   }
 
-  private transaction<T>(fn: () => T): T {
+  /**
+   * Run synchronous work under one SQLite write lock. Re-entrant calls participate
+   * in the outer transaction so compound store/collaboration mutations stay atomic
+   * across concurrent sessions and processes sharing the same database file.
+   */
+  withTransaction<T>(fn: () => T): T {
     const db = this.connection()
+    if (this.transactionDepth > 0) {
+      this.transactionDepth += 1
+      try {
+        return fn()
+      } finally {
+        this.transactionDepth -= 1
+      }
+    }
     db.exec("BEGIN IMMEDIATE")
+    this.transactionDepth = 1
     try {
       const result = fn()
       db.exec("COMMIT")
@@ -885,7 +919,13 @@ export class MemoryStore {
         // ignore rollback failures
       }
       throw error
+    } finally {
+      this.transactionDepth = 0
     }
+  }
+
+  private transaction<T>(fn: () => T): T {
+    return this.withTransaction(fn)
   }
 
   private migrateLegacy(db: SqliteDatabase): void {
@@ -1649,6 +1689,8 @@ export class MemoryStore {
   }
 
   upsert(input: MemoryInput): MemoryRecord {
+    return this.withTransaction(() => {
+
     const db = this.connection()
     const kindFromInput = normalizeKind(input.kind)
     if (input.kind !== undefined && kindFromInput === undefined)
@@ -1683,6 +1725,8 @@ export class MemoryStore {
     const saved = this.getFullById(db, created)
     if (!saved) throw new Error("failed to save memory")
     return this.toFacade(saved)
+
+    })
   }
 
   private getIndex(db: SqliteDatabase, id?: number, key?: string): { id: number; kind: MemoryKind } | undefined {
@@ -1751,6 +1795,8 @@ export class MemoryStore {
   }
 
   update(id: number, patch: MemoryUpdate): MemoryRecord | undefined {
+    return this.withTransaction(() => {
+
     const db = this.connection()
     const createdId = this.transaction(() => {
       const existingFull = this.getFullById(db, id)
@@ -1771,6 +1817,8 @@ export class MemoryStore {
     if (createdId === undefined) return undefined
     const updated = this.getById(createdId)
     return updated
+
+    })
   }
 
   delete(id?: number, key?: string): boolean {
@@ -1789,6 +1837,8 @@ export class MemoryStore {
   }
 
   markRead(id: number, sessionId?: string): MemoryRecord | undefined {
+    return this.withTransaction(() => {
+
     const db = this.connection()
     const index = this.getIndex(db, id)
     if (!index) return undefined
@@ -1809,6 +1859,8 @@ export class MemoryStore {
       )
     }
     return this.getById(id)
+
+    })
   }
 
   list(query: MemoryQuery = {}): MemoryRecord[] {
@@ -2008,6 +2060,8 @@ export class MemoryStore {
   }
 
   addJournal(input: WorkJournalInput): WorkJournalEntry {
+    return this.withTransaction(() => {
+
     const db = this.connection()
     const createdAt = input.created_at ?? Date.now()
     const tags = normalizeTags(input.tags)
@@ -2062,6 +2116,8 @@ export class MemoryStore {
       tags,
       created_at: createdAt,
     }
+
+    })
   }
 
   listJournal(query: WorkJournalQuery = {}): WorkJournalEntry[] {
@@ -2166,6 +2222,8 @@ export class MemoryStore {
   }
 
   updateWorkerState(sessionId: string, patch: WorkerStatePatch): WorkerState {
+    return this.withTransaction(() => {
+
     const db = this.connection()
     const existing = this.getWorkerState(sessionId)
     const now = Date.now()
@@ -2250,6 +2308,8 @@ export class MemoryStore {
       next.updated_at,
     )
     return next
+
+    })
   }
 
   listWorkerStates(status?: WorkerStatus, limit = 100): WorkerState[] {

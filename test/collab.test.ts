@@ -789,3 +789,60 @@ test("failed auto-delivery injection can restore authorized messages safely for 
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test("multiple collaboration service instances sharing one SQLite DB see fresh state without stale seq/message overwrites", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "stayalive-collab-multi-instance-"))
+  const dbA = path.join(dir, "node-a.db")
+  const dbB = path.join(dir, "node-b.db")
+  const options = { mailboxDir: "", maxDepth: 3, maxMessages: 50, maxLinks: 10, inviteTtlMs: 86400000, maxEnvelopeChars: 65536 }
+  const openStore = (dbFile: string) => new MemoryStore(dbFile)
+  let linkId = ""
+  {
+    const storeA = new MemoryStore(dbA)
+    const storeB = new MemoryStore(dbB)
+    const serviceA = new CollabService({ store: storeA, nodeName: "Shared DB Node A", ...options })
+    const serviceB = new CollabService({ store: storeB, nodeName: "Shared DB Node B", ...options })
+    try {
+      const invite = serviceA.createInvite({
+        mode: "collab",
+        requestedCapabilities: ["message.send"],
+        offeredCapabilities: ["message.send"],
+      })
+      const pending = serviceB.acceptInvite(invite.token)
+      const auth = serviceB.authorizeInvite(pending.inviteId, { approve: true })
+      linkId = serviceA.completeInvite(auth.responseToken).linkId
+    } finally {
+      storeA.close()
+      storeB.close()
+    }
+  }
+  const storeA1 = openStore(dbA)
+  const storeA2 = openStore(dbA)
+  const storeB2 = openStore(dbB)
+  const serviceA1 = new CollabService({ store: storeA1, nodeName: "Shared DB Node A", ...options })
+  const serviceA2 = new CollabService({ store: storeA2, nodeName: "Shared DB Node A", ...options })
+  const serviceB = new CollabService({ store: storeB2, nodeName: "Shared DB Node B", ...options })
+  try {
+    const receivedIds: string[] = []
+    for (let seq = 1; seq <= 8; seq++) {
+      const sender = seq % 2 === 1 ? serviceA1 : serviceA2
+      const sent = sender.sendMessage({ linkId, type: "message", payload: { seq, sender: seq % 2 === 1 ? "A1" : "A2" } })
+      assert.equal(sent.seq, seq, `instance alternating send preserves global seq at ${seq}`)
+      const received = serviceB.receiveEnvelopeToken(sent.envelopeToken)
+      assert.equal(received.seq, seq)
+      receivedIds.push(sent.messageId)
+    }
+    assert.equal(new Set(receivedIds).size, 8)
+    assert.equal(serviceA1.listLinks()[0].outboundSeq, 8)
+    assert.equal(serviceA2.listLinks()[0].outboundSeq, 8)
+    assert.equal(serviceA1.listMessages({ direction: "outbound", limit: 20 }).length, 8)
+    assert.equal(serviceA2.listMessages({ direction: "outbound", limit: 20 }).length, 8)
+    assert.equal(serviceB.listLinks()[0].inboundHighestSeq, 8)
+    assert.equal(serviceB.listMessages({ direction: "inbound", limit: 20 }).length, 8)
+  } finally {
+    storeA1.close()
+    storeA2.close()
+    storeB2.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

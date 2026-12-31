@@ -225,6 +225,7 @@ export interface CollabServiceOptions {
     readonly path: string
     getMeta(key: string): string | undefined
     setMeta(key: string, value: string): void
+    withTransaction?: <T>(fn: () => T) => T
   }
   readonly nodeName?: string
   readonly mailboxDir?: string
@@ -652,6 +653,8 @@ function identityPublicForToken(identity: CollabIdentityRecord): CollabNodePubli
 
 export class CollabService {
   private state: CollabState | undefined
+  private stateRaw: string | undefined
+  private databasePermissionsSecured = false
   private readonly options: CollabServiceOptions
   private readonly now: () => number
 
@@ -660,7 +663,13 @@ export class CollabService {
     this.now = options.now ?? Date.now
   }
 
+  private runExclusive<T>(fn: () => T): T {
+    const store = this.options.store
+    return typeof store.withTransaction === "function" ? store.withTransaction(fn) : fn()
+  }
+
   private secureDatabaseFiles(): void {
+    if (this.databasePermissionsSecured) return
     const dbPath = this.options.store.path
     if (!dbPath || dbPath === ":memory:" || dbPath.startsWith("file:")) return
     for (const candidate of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
@@ -670,13 +679,15 @@ export class CollabService {
         // Best-effort hardening; filesystem ACLs still govern permissions.
       }
     }
+    this.databasePermissionsSecured = true
   }
 
   private loadState(): CollabState {
-    if (this.state) return this.state
     const raw = this.options.store.getMeta(COLLAB_META_KEY)
+    if (this.state && raw === this.stateRaw) return this.state
     if (!raw) {
       this.state = { version: COLLAB_STATE_VERSION, invites: [], links: [], messages: [], acceptedTasks: [] }
+      this.stateRaw = undefined
       return this.state
     }
     try {
@@ -723,6 +734,7 @@ export class CollabService {
               }))
           : [],
       }
+      this.stateRaw = raw
       return this.state
     } catch {
       throw new CollabError("collaboration state is corrupt; refusing to continue to avoid losing trust links")
@@ -732,7 +744,9 @@ export class CollabService {
   private saveState(): void {
     const state = this.loadState()
     this.pruneState(state)
-    this.options.store.setMeta(COLLAB_META_KEY, JSON.stringify(state))
+    const encoded = JSON.stringify(state)
+    this.options.store.setMeta(COLLAB_META_KEY, encoded)
+    this.stateRaw = encoded
     this.secureDatabaseFiles()
   }
 
@@ -791,6 +805,8 @@ export class CollabService {
   }
 
   ensureIdentity(): CollabNodePublicInfo {
+    return this.runExclusive(() => {
+
     const state = this.loadState()
     if (state.identity) return this.publicIdentity(state.identity)
     const signKeys = generateKeyPairSync("ed25519")
@@ -809,6 +825,8 @@ export class CollabService {
     state.identity = identity
     this.saveState()
     return this.publicIdentity(identity)
+
+    })
   }
 
   private sanitizeStoredNodeInfo(info: CollabNodePublicInfo, label: string): CollabNodePublicInfo {
@@ -938,6 +956,8 @@ export class CollabService {
   }
 
   createInvite(input: CollabInviteCreateInput): CollabInviteView & { readonly token: string } {
+    return this.runExclusive(() => {
+
     const identity = this.privateIdentity()
     const state = this.loadState()
     const now = this.now()
@@ -1031,9 +1051,13 @@ export class CollabService {
     state.invites.push(record)
     this.saveState()
     return { ...this.inviteView(record), token }
+
+    })
   }
 
   acceptInvite(token: unknown): CollabInviteView {
+    return this.runExclusive(() => {
+
     if (typeof token !== "string") throw new CollabError("invalid invite token")
     const identity = this.ensureIdentity()
     const state = this.loadState()
@@ -1095,6 +1119,8 @@ export class CollabService {
     state.invites.push(record)
     this.saveState()
     return this.inviteView(record)
+
+    })
   }
 
   authorizeInvite(
@@ -1107,6 +1133,8 @@ export class CollabService {
       readonly reason?: string
     },
   ): CollabInviteView & { readonly responseToken?: string } {
+    return this.runExclusive(() => {
+
     const identity = this.privateIdentity()
     const state = this.loadState()
     const now = this.now()
@@ -1212,9 +1240,13 @@ export class CollabService {
     invite.reason = typeof input.reason === "string" ? collabPreview(input.reason, 300) : invite.reason ?? null
     this.saveState()
     return { ...this.inviteView(invite), responseToken, linkId: link.id }
+
+    })
   }
 
   completeInvite(responseToken: unknown): CollabInviteView & { readonly linkId: string } {
+    return this.runExclusive(() => {
+
     const identity = this.ensureIdentity()
     const state = this.loadState()
     const now = this.now()
@@ -1287,6 +1319,8 @@ export class CollabService {
     invite.updatedAt = now
     this.saveState()
     return { ...this.inviteView(invite), linkId: link.id }
+
+    })
   }
 
   private createLinkRecord(
@@ -1329,6 +1363,8 @@ export class CollabService {
   }
 
   revokeLink(linkId: string, reason?: string): CollabLinkView {
+    return this.runExclusive(() => {
+
     const state = this.loadState()
     const link = state.links.find((item) => item.id === linkId)
     if (!link) throw new CollabError("link not found")
@@ -1339,6 +1375,8 @@ export class CollabService {
       this.saveState()
     }
     return this.linkView(link)
+
+    })
   }
 
   listLinks(includeRevoked = false): CollabLinkView[] {
@@ -1605,31 +1643,50 @@ export class CollabService {
 
   private storeInbound(envelope: CollabEnvelope): CollabMessageView {
     this.ensureIdentity()
-    const state = this.loadState()
+    // Cryptographic verification/decryption happens before taking the SQLite write lock;
+    // replay/revocation invariants are re-checked atomically below before persisting.
     const decoded = this.decryptEnvelope(envelope)
-    const link = decoded.link
-    const message: CollabMessageRecord = {
-      id: envelope.id,
-      linkId: link.id,
-      peerNodeId: envelope.sender,
-      direction: "inbound",
-      seq: envelope.seq,
-      type: decoded.type,
-      payloadText: decoded.payloadText,
-      sentAt: envelope.sentAt,
-      receivedAt: this.now(),
-      status: "pending",
-      note: null,
-      threadId: decoded.threadId ?? null,
-      replyTo: decoded.replyTo ?? null,
-    }
-    state.messages.push(message)
-    link.inboundSeenSeqs.push(envelope.seq)
-    link.inboundHighestSeq = Math.max(link.inboundHighestSeq, envelope.seq)
-    const cutoff = link.inboundHighestSeq - MAX_SEQ_WINDOW
-    link.inboundSeenSeqs = link.inboundSeenSeqs.filter((seq) => seq > cutoff).sort((a, b) => a - b)
-    this.saveState()
-    return this.messageView(message)
+    return this.runExclusive(() => {
+      const state = this.loadState()
+      const link = state.links.find(
+        (item) =>
+          item.id === decoded.link.id &&
+          item.status === "active" &&
+          item.peer.nodeId === envelope.sender,
+      )
+      if (!link) throw new CollabError("no active authorized link for envelope sender")
+      if (state.messages.some((message) => message.id === envelope.id)) {
+        throw new CollabError("duplicate encrypted envelope")
+      }
+      if ((link.inboundSeenSeqs ?? []).includes(envelope.seq)) {
+        throw new CollabError("replay detected: duplicate sequence")
+      }
+      if (link.inboundHighestSeq > MAX_SEQ_WINDOW && envelope.seq <= link.inboundHighestSeq - MAX_SEQ_WINDOW) {
+        throw new CollabError("replay detected: sequence outside sliding window")
+      }
+      const message: CollabMessageRecord = {
+        id: envelope.id,
+        linkId: link.id,
+        peerNodeId: envelope.sender,
+        direction: "inbound",
+        seq: envelope.seq,
+        type: decoded.type,
+        payloadText: decoded.payloadText,
+        sentAt: envelope.sentAt,
+        receivedAt: this.now(),
+        status: "pending",
+        note: null,
+        threadId: decoded.threadId ?? null,
+        replyTo: decoded.replyTo ?? null,
+      }
+      state.messages.push(message)
+      link.inboundSeenSeqs.push(envelope.seq)
+      link.inboundHighestSeq = Math.max(link.inboundHighestSeq, envelope.seq)
+      const cutoff = link.inboundHighestSeq - MAX_SEQ_WINDOW
+      link.inboundSeenSeqs = link.inboundSeenSeqs.filter((seq) => seq > cutoff).sort((a, b) => a - b)
+      this.saveState()
+      return this.messageView(message)
+    })
   }
 
   sendMessage(input: {
@@ -1640,88 +1697,106 @@ export class CollabService {
     readonly threadId?: string | null
     readonly replyTo?: string | null
   }): CollabSendResult {
-    const identity = this.privateIdentity()
-    const state = this.loadState()
-    const link = this.requireActiveLink(state, input.linkId, input.peerNodeId)
-    if (!COLLAB_MESSAGE_TYPES.includes(input.type)) throw new CollabError(`unsupported message type: ${input.type}`)
-    const required = COLLAB_MESSAGE_TYPE_CAPABILITY[input.type]
-    if (!link.canCall.includes(required)) throw new CollabError(`local link is not authorized to call ${required}`)
-    if (!input.payload || typeof input.payload !== "object" || Array.isArray(input.payload)) {
-      throw new CollabError("payload must be a JSON object")
-    }
-    let payloadText: string
-    try {
-      payloadText = JSON.stringify(input.payload)
-    } catch {
-      throw new CollabError("payload is not JSON serializable")
-    }
-    if (payloadText.length > Math.floor(this.options.maxEnvelopeChars * MAX_ENVELOPE_PLAINTEXT_RATIO)) {
-      throw new CollabError("payload exceeds configured encrypted envelope size limit")
-    }
-    const seq = link.outboundSeq + 1
-    const messageId = randomId("msg")
-    const now = this.now()
-    const referenceId = (value: string | null | undefined, label: string): string | null => {
-      if (value === undefined || value === null || value === "") return null
-      if (typeof value !== "string" || !/^(?:msg|thr)_[A-Za-z0-9_-]{8,64}$/.test(value)) {
-        throw new CollabError(`invalid ${label}`)
+    const prepared = this.runExclusive(() => {
+      const identity = this.privateIdentity()
+      const state = this.loadState()
+      const link = this.requireActiveLink(state, input.linkId, input.peerNodeId)
+      if (!COLLAB_MESSAGE_TYPES.includes(input.type)) throw new CollabError(`unsupported message type: ${input.type}`)
+      const required = COLLAB_MESSAGE_TYPE_CAPABILITY[input.type]
+      if (!link.canCall.includes(required)) throw new CollabError(`local link is not authorized to call ${required}`)
+      if (!input.payload || typeof input.payload !== "object" || Array.isArray(input.payload)) {
+        throw new CollabError("payload must be a JSON object")
       }
-      return value
-    }
-    let replyTo = referenceId(input.replyTo, "reply_to")
-    let threadId = referenceId(input.threadId, "thread_id")
-    if (replyTo) {
-      const target = state.messages.find((message) => message.id === replyTo && message.linkId === link.id)
-      if (target) {
-        const targetThread = target.threadId ?? target.id
-        if (threadId && threadId !== targetThread) throw new CollabError("thread_id does not match reply_to message thread")
-        threadId = targetThread
-      } else if (!threadId || threadId !== replyTo) {
-        throw new CollabError("reply_to message not found locally; pass thread_id equal to reply_to only when replying to an older directive")
+      let payloadText: string
+      try {
+        payloadText = JSON.stringify(input.payload)
+      } catch {
+        throw new CollabError("payload is not JSON serializable")
       }
-    }
-    if (!threadId) threadId = messageId
-    if (replyTo && threadId !== replyTo) {
-      // Replies to existing messages inherit their thread; an explicit older-directive fallback uses reply_to as its own thread root.
-      const target = state.messages.find((message) => message.id === replyTo && message.linkId === link.id)
-      if (!target) threadId = replyTo
-    }
-    const envelope = this.buildEnvelope(identity, link, messageId, seq, input.type, payloadText, now, threadId, replyTo)
-    const envelopeToken = encodeEnvelopeToken(envelope)
-    if (envelopeToken.length > this.options.maxEnvelopeChars) {
-      throw new CollabError("encrypted envelope exceeds configured size limit")
-    }
-    link.outboundSeq = seq
-    const message: CollabMessageRecord = {
-      id: messageId,
-      linkId: link.id,
-      peerNodeId: link.peer.nodeId,
-      direction: "outbound",
-      seq,
-      type: input.type,
-      payloadText,
-      sentAt: now,
-      receivedAt: null,
-      status: "sent",
-      note: null,
-      threadId,
-      replyTo,
-    }
-    state.messages.push(message)
+      if (payloadText.length > Math.floor(this.options.maxEnvelopeChars * MAX_ENVELOPE_PLAINTEXT_RATIO)) {
+        throw new CollabError("payload exceeds configured encrypted envelope size limit")
+      }
+      const seq = link.outboundSeq + 1
+      const messageId = randomId("msg")
+      const now = this.now()
+      const referenceId = (value: string | null | undefined, label: string): string | null => {
+        if (value === undefined || value === null || value === "") return null
+        if (typeof value !== "string" || !/^(?:msg|thr)_[A-Za-z0-9_-]{8,64}$/.test(value)) {
+          throw new CollabError(`invalid ${label}`)
+        }
+        return value
+      }
+      let replyTo = referenceId(input.replyTo, "reply_to")
+      let threadId = referenceId(input.threadId, "thread_id")
+      if (replyTo) {
+        const target = state.messages.find((message) => message.id === replyTo && message.linkId === link.id)
+        if (target) {
+          const targetThread = target.threadId ?? target.id
+          if (threadId && threadId !== targetThread) {
+            throw new CollabError("thread_id does not match reply_to message thread")
+          }
+          threadId = targetThread
+        } else if (!threadId || threadId !== replyTo) {
+          throw new CollabError("reply_to message not found locally; pass thread_id equal to reply_to only when replying to an older directive")
+        }
+      }
+      if (!threadId) threadId = messageId
+      if (replyTo && threadId !== replyTo) {
+        // Replies to existing messages inherit their thread; an explicit older-directive fallback uses reply_to as its own thread root.
+        const target = state.messages.find((message) => message.id === replyTo && message.linkId === link.id)
+        if (!target) threadId = replyTo
+      }
+      const envelope = this.buildEnvelope(identity, link, messageId, seq, input.type, payloadText, now, threadId, replyTo)
+      const envelopeToken = encodeEnvelopeToken(envelope)
+      if (envelopeToken.length > this.options.maxEnvelopeChars) {
+        throw new CollabError("encrypted envelope exceeds configured size limit")
+      }
+      link.outboundSeq = seq
+      const message: CollabMessageRecord = {
+        id: messageId,
+        linkId: link.id,
+        peerNodeId: link.peer.nodeId,
+        direction: "outbound",
+        seq,
+        type: input.type,
+        payloadText,
+        sentAt: now,
+        receivedAt: null,
+        status: "sent",
+        note: null,
+        threadId,
+        replyTo,
+      }
+      state.messages.push(message)
+      this.saveState()
+      return {
+        messageId,
+        linkId: link.id,
+        peerNodeId: link.peer.nodeId,
+        seq,
+        type: input.type,
+        now,
+        envelopeToken,
+        threadId,
+        replyTo,
+      }
+    })
+    // Mailbox filesystem I/O occurs outside the SQLite write transaction. Local state is durable first;
+    // if delivery fails the caller still gets the manual encrypted envelope token fallback.
     let transport: "mailbox" | "token" = "token"
     let mailboxPath: string | undefined
     let deliveryError: string | undefined
     if (this.options.mailboxDir) {
       try {
-        const inboxDir = path.join(this.options.mailboxDir, "inbox", link.peer.nodeId)
+        const inboxDir = path.join(this.options.mailboxDir, "inbox", prepared.peerNodeId)
         mkdirSync(inboxDir, { recursive: true, mode: 0o700 })
         try {
           chmodSync(inboxDir, 0o700)
         } catch {}
-        const filename = `${String(now).padStart(16, "0")}-${String(seq).padStart(8, "0")}-${messageId}.sac`
-        const tempPath = path.join(inboxDir, `.${messageId}.tmp`)
+        const filename = `${String(prepared.now).padStart(16, "0")}-${String(prepared.seq).padStart(8, "0")}-${prepared.messageId}.sac`
+        const tempPath = path.join(inboxDir, `.${prepared.messageId}.tmp`)
         mailboxPath = path.join(inboxDir, filename)
-        writeFileSync(tempPath, envelopeToken, { encoding: "utf8", mode: 0o600 })
+        writeFileSync(tempPath, prepared.envelopeToken, { encoding: "utf8", mode: 0o600 })
         renameSync(tempPath, mailboxPath)
         transport = "mailbox"
       } catch (error) {
@@ -1730,19 +1805,18 @@ export class CollabService {
         mailboxPath = undefined
       }
     }
-    this.saveState()
     return {
-      messageId,
-      linkId: link.id,
-      peerNodeId: link.peer.nodeId,
-      seq,
-      type: input.type,
+      messageId: prepared.messageId,
+      linkId: prepared.linkId,
+      peerNodeId: prepared.peerNodeId,
+      seq: prepared.seq,
+      type: prepared.type,
       transport,
       mailboxPath,
-      envelopeToken,
+      envelopeToken: prepared.envelopeToken,
       deliveryError,
-      threadId,
-      replyTo,
+      threadId: prepared.threadId,
+      replyTo: prepared.replyTo,
     }
   }
 
@@ -1864,6 +1938,8 @@ export class CollabService {
   }
 
   claimAutoDeliveries(maxMessages = 2, maxPerHour = 60): CollabMessageView[] {
+    return this.runExclusive(() => {
+
     const state = this.loadState()
     const now = this.now()
     let changed = false
@@ -1894,9 +1970,13 @@ export class CollabService {
     }
     if (changed) this.saveState()
     return delivered
+
+    })
   }
 
   confirmAutoDeliveries(messageIds: readonly string[]): number {
+    return this.runExclusive(() => {
+
     if (messageIds.length === 0) return 0
     const wanted = new Set(messageIds.slice(0, 20))
     const state = this.loadState()
@@ -1914,9 +1994,13 @@ export class CollabService {
     }
     if (confirmed > 0) this.saveState()
     return confirmed
+
+    })
   }
 
   restoreAutoDeliveries(messageIds: readonly string[]): number {
+    return this.runExclusive(() => {
+
     if (messageIds.length === 0) return 0
     const wanted = new Set(messageIds.slice(0, 20))
     const state = this.loadState()
@@ -1937,6 +2021,8 @@ export class CollabService {
     }
     if (restored > 0) this.saveState()
     return restored
+
+    })
   }
 
   registerAcceptedTask(input: {
@@ -1945,6 +2031,8 @@ export class CollabService {
     readonly taskMemoryId?: number | null
     readonly title?: string | null
   }): CollabAcceptedTaskView {
+    return this.runExclusive(() => {
+
     const state = this.loadState()
     const message = state.messages.find((item) => item.id === input.messageId)
     if (!message && !state.acceptedTasks?.some((item) => item.messageId === input.messageId)) {
@@ -1970,6 +2058,8 @@ export class CollabService {
     state.acceptedTasks!.push(record)
     this.saveState()
     return { ...record }
+
+    })
   }
 
   findAcceptedTask(input: { readonly taskKey?: string; readonly taskMemoryId?: number }): CollabAcceptedTaskView | null {
@@ -1988,22 +2078,34 @@ export class CollabService {
   }
 
   getMessage(messageId: string, status?: string, note?: string): CollabMessageView {
+    return this.runExclusive(() => {
+
     const state = this.loadState()
     const message = state.messages.find((item) => item.id === messageId)
     if (!message) throw new CollabError("message not found")
+    let changed = false
     if (status !== undefined) {
       if (!["read", "processed", "rejected"].includes(status)) {
         throw new CollabError("status must be read, processed or rejected")
       }
       if (message.direction !== "inbound") throw new CollabError("only inbound messages can change processing status")
       if (message.status === "processed" && status !== "processed") throw new CollabError("processed message status cannot regress")
-      message.status = status as CollabMessageStatus
-      message.note = typeof note === "string" ? collabPreview(note, 300) : message.note ?? null
+      const nextNote = typeof note === "string" ? collabPreview(note, 300) : message.note ?? null
+      if (message.status !== status || message.note !== nextNote || message.autoDeliveryPending === true) {
+        message.status = status as CollabMessageStatus
+        message.note = nextNote
+        message.autoDeliveryPending = false
+        changed = true
+      }
     } else if (message.direction === "inbound" && message.status === "pending") {
       message.status = "read"
+      message.autoDeliveryPending = false
+      changed = true
     }
-    this.saveState()
+    if (changed) this.saveState()
     return this.messageView(message, true)
+
+    })
   }
 
   authorizeTaskAcceptance(messageId: string): { readonly message: CollabMessageView; readonly link: CollabLinkView } {
