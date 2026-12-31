@@ -42,14 +42,14 @@ Or remove the local `./` entry and install from Git:
 opencode plugin add 'git+https://github.com/zazazrt/stayAlive.git'
 ```
 
-### Offline install (v0.0.1 release)
+### Offline install (v0.0.2 release)
 
 Download the offline archive from the GitHub Release assets, extract and run the installer — no network/npm install is required at runtime:
 
 ```sh
-tar -xzf stayAlive-v0.0.1-offline.tar.gz
-cd stayAlive-v0.0.1-offline
-./install-offline.sh "$HOME/.local/share/opencode/stayAlive-v0.0.1"
+tar -xzf stayAlive-v0.0.2-offline.tar.gz
+cd stayAlive-v0.0.2-offline
+./install-offline.sh "$HOME/.local/share/opencode/stayAlive-v0.0.2"
 ```
 
 Then point `plugins` at the absolute installed directory in `opencode.jsonc`:
@@ -59,7 +59,7 @@ Then point `plugins` at the absolute installed directory in `opencode.jsonc`:
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "/ABS/PATH/.local/share/opencode/stayAlive-v0.0.1",
+      "package": "/ABS/PATH/.local/share/opencode/stayAlive-v0.0.2",
       "options": {}
     }
   ]
@@ -297,7 +297,7 @@ All tables share a globally unique numeric id allocated from `memory_index(id, k
 
 Indexes exist on scope/pinned columns, task list status, task item ordering and read sessions. Opening an older database with the v1 generic `memories` table automatically migrates rows into the matching human tables (preserving ids, keys, tags, task checklist items and reads) and drops the legacy table.
 
-SQLite access uses Node's built-in `node:sqlite` (`DatabaseSync`), with `better-sqlite3` as a fallback if installed. WAL mode uses `synchronous=NORMAL`, `busy_timeout=10000`, memory temp store and bounded page cache; existing up-to-date databases skip schema DDL/write locks on open. Multi-statement memory/task/journal/worker/collab mutations run under re-entrant `BEGIN IMMEDIATE` transactions so concurrent agent sessions/processes sharing one DB cannot lose updates or create duplicate keys; collab state cache invalidates by raw SQLite metadata and cryptographic/mailbox I/O happens outside short write locks. Task-list reads batch-hydrate all checklist items with one child query rather than one query per task list row; worker idle processing reuses pre-audit scans when no generation decision changed state.
+SQLite access uses Node's built-in `node:sqlite` (`DatabaseSync`), with `better-sqlite3` as a fallback if installed. WAL mode uses `synchronous=NORMAL`, short native `busy_timeout=50ms` plus jittered `BEGIN IMMEDIATE` retry up to a 10s deadline, memory temp store and bounded page cache; connection-setup PRAGMAs also retry transient lock contention so multiple containers can open a shared DB concurrently. Existing up-to-date databases skip schema DDL/write locks on open. Multi-statement memory/task/journal/worker/collab mutations run under re-entrant `BEGIN IMMEDIATE` transactions so concurrent agent sessions/processes sharing one DB cannot lose updates or create duplicate keys; collab state cache invalidates by raw SQLite metadata and cryptographic/mailbox I/O happens outside short write locks. Task-list reads batch-hydrate all checklist items with one child query rather than one query per task list row; worker idle processing reuses pre-audit scans when no generation decision changed state.
 
 ## Development
 
@@ -308,6 +308,19 @@ npm test
 ```
 
 `npm test` runs the store/plugin tests with Node's built-in test runner and TypeScript type stripping (`node --experimental-strip-types --test`). Tests use Node's built-in `node:sqlite`, so Node.js >= 22.5 is required.
+
+### Docker multi-container isolated testing
+
+`scripts/docker-test/` contains an isolated multi-container harness (`run_multicontainer_suite.sh`, modes `unit/store/collab/runtime/full`) and a large autonomous system-development simulator (`run_large_system_simulation.sh`) using `node:22-bookworm-slim`, `--network none`, capability dropping, per-task mounts and per-run SQLite/mailbox data. See [`scripts/docker-test/README.md`](scripts/docker-test/README.md) for server layout, commands and regression baselines.
+
+Four parameterized Aurora autonomous hierarchy regressions completed with zero failures/violations:
+
+| run | domains×workers×directives×items | containers | directives | checklist items | memory records | task/item rows | encrypted mailbox files | wall time |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `large_system_r1` | 8×3×10×20 | 33 | 80 | 1,600 | 754 | 160 / 3,200 | 328 | 88.0s |
+| `large_system_r2` | 10×4×12×20 | 51 | 120 | 2,400 | 1,142 | 240 / 4,800 | 490 | 142.7s |
+| `large_system_r3` | 12×3×9×25 | 49 | 108 | 2,700 | 1,082 | 216 / 5,400 | 444 | 149.3s |
+| `large_system_r4` | 6×2×8×50 | 19 | 48 | 2,400 | 446 | 96 / 4,800 | 198 | 61.0s |
 
 Source layout:
 

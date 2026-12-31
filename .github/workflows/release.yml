@@ -1,0 +1,95 @@
+name: Build and publish stayAlive release assets
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing git tag to build/publish from (for example v0.0.2)
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  publish-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tagged source including full history for version notes
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build offline tar.gz zip npm tarball without committing binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./package.json').version")
+          STAGE="release-build/stayAlive-v${VERSION}-offline"
+          ASSETS="release-build/assets"
+          ASSETS_ABS="$PWD/$ASSETS"
+          mkdir -p "$STAGE" "$ASSETS"
+          cp -R src docs test scripts "$STAGE/"
+          cp README.md CHANGELOG.md LICENSE package.json opencode.jsonc install-offline.sh "$STAGE/"
+          chmod +x "$STAGE/install-offline.sh" "$STAGE"/scripts/docker-test/*.sh
+          (
+            cd "$STAGE"
+            find . -type f ! -name MANIFEST.sha256 | sort | sed 's#^\./##' | xargs sha256sum > MANIFEST.sha256
+          )
+          (
+            cd release-build
+            tar --sort=name --mtime='2026-12-31 00:00:00 UTC' --owner=0 --group=0 --numeric-owner \
+              -cf "stayAlive-v${VERSION}-offline.tar" "stayAlive-v${VERSION}-offline"
+            gzip -n -9 "stayAlive-v${VERSION}-offline.tar"
+            zip -q -r -X "${ASSETS_ABS}/stayAlive-v${VERSION}-offline.zip" "stayAlive-v${VERSION}-offline"
+            cp "stayAlive-v${VERSION}-offline.tar.gz" "${ASSETS_ABS}/"
+          )
+          npm pack --pack-destination "$ASSETS"
+          (
+            cd "$ASSETS"
+            sha256sum "stayAlive-v${VERSION}-offline.tar.gz" "stayAlive-v${VERSION}-offline.zip" "stayAlive-${VERSION}.tgz" > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+            ls -lh
+          )
+          awk '/^## v/{if(found) exit; found=1} found{print}' CHANGELOG.md > release-build/release_notes.md
+          test -s release-build/release_notes.md
+
+      - name: Create or update GitHub Release with verified offline assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION=$(node -p "require('./package.json').version")
+          ASSETS="release-build/assets"
+          case "$TAG" in
+            v*) ;;
+            *) echo "Release tag must start with v (got $TAG)" >&2; exit 1 ;;
+          esac
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$REPO" --clobber \
+              "$ASSETS/stayAlive-v${VERSION}-offline.tar.gz" \
+              "$ASSETS/stayAlive-v${VERSION}-offline.zip" \
+              "$ASSETS/stayAlive-${VERSION}.tgz" \
+              "$ASSETS/SHA256SUMS.txt"
+            gh release edit "$TAG" --repo "$REPO" \
+              --title "stayAlive v${VERSION} — Offline Release" \
+              --notes-file release-build/release_notes.md
+          else
+            gh release create "$TAG" \
+              "$ASSETS/stayAlive-v${VERSION}-offline.tar.gz" \
+              "$ASSETS/stayAlive-v${VERSION}-offline.zip" \
+              "$ASSETS/stayAlive-${VERSION}.tgz" \
+              "$ASSETS/SHA256SUMS.txt" \
+              --repo "$REPO" \
+              --verify-tag \
+              --title "stayAlive v${VERSION} — Offline Release" \
+              --notes-file release-build/release_notes.md \
+              --latest
+          fi

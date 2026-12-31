@@ -1,22 +1,22 @@
-# 离线安装与验证（v0.0.1）
+# 离线安装与验证（v0.0.2）
 
 stayAlive 运行时只依赖 OpenCode/Bun 自带能力与 Node/Bun SQLite，无需联网安装 npm 依赖。
 
 ## Linux / macOS — tar.gz
 
 ```sh
-tar -xzf stayAlive-v0.0.1-offline.tar.gz
-cd stayAlive-v0.0.1-offline
-./install-offline.sh "$HOME/.local/share/opencode/stayAlive-v0.0.1"
+tar -xzf stayAlive-v0.0.2-offline.tar.gz
+cd stayAlive-v0.0.2-offline
+./install-offline.sh "$HOME/.local/share/opencode/stayAlive-v0.0.2"
 ```
 
 ## Windows / macOS / Linux — zip
 
-解压 `stayAlive-v0.0.1-offline.zip` 后，在 POSIX shell（Linux/macOS/Git Bash）运行：
+解压 `stayAlive-v0.0.2-offline.zip` 后，在 POSIX shell（Linux/macOS/Git Bash）运行：
 
 ```sh
-cd stayAlive-v0.0.1-offline
-sh install-offline.sh "$HOME/.local/share/opencode/stayAlive-v0.0.1"
+cd stayAlive-v0.0.2-offline
+sh install-offline.sh "$HOME/.local/share/opencode/stayAlive-v0.0.2"
 ```
 
 ## 配置 opencode.jsonc
@@ -42,14 +42,14 @@ sh install-offline.sh "$HOME/.local/share/opencode/stayAlive-v0.0.1"
 
 `package` 使用解压或安装后的绝对目录路径即可离线加载；OpenCode/Bun 直接执行其中的 `src/index.ts`，无需 `npm install`。
 
-## npm tarball — stayAlive-0.0.1.tgz
+## npm tarball — stayAlive-0.0.2.tgz
 
 如果使用的 OpenCode 插件流程支持本地 npm tarball：
 
 ```sh
-tar -xzf stayAlive-0.0.1.tgz
+tar -xzf stayAlive-0.0.2.tgz
 # 解压得到 package/；将 opencode.jsonc plugins package 指向该 package/ 绝对目录，
-# 或离线执行 npm install --offline ./stayAlive-0.0.1.tgz（取决于宿主插件安装方式）
+# 或离线执行 npm install --offline ./stayAlive-0.0.2.tgz（取决于宿主插件安装方式）
 ```
 
 ## 验证清单

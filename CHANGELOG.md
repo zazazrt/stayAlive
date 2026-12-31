@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.0.2 — 2026-12-31
+
+Patch release focused on Node 22/container reliability plus multi-container test automation.
+
+### Fixes
+- Keep audit/generation timeout timer referenced while `Promise.race` awaits generation; prevents Node 22 standalone worker/test event-loop early exit and `cancelledByParent`.
+- Retry all SQLite connection-setup PRAGMAs (`cache_size`, `journal_mode`, `synchronous`, `wal_autocheckpoint`, bounds/pragmas) under jittered lock contention; fixes `database is locked` when multiple Docker containers open the same SQLite DB concurrently.
+- Jittered bounded `BEGIN IMMEDIATE` acquisition (short native wait + randomized backoff deadline) improves multi-container SQLite writer fairness and latency tails.
+- Remove committed release binaries/directory from repository; release assets are built dynamically by GitHub Actions from tagged source.
+
+### Testing automation & regression baselines
+- Added `scripts/docker-test/`: isolated Docker multi-container harness for unit/store/collab/runtime/full suites and autonomous Aurora large-system hierarchy simulation.
+- Node 22 container: 106 tests pass; multi-container SQLite suite 11,376 actions zero errors/no duplicate keys; encrypted collab two waves 560 messages exactly-once/spam quarantine; real compiled OpenCode runtime smoke cycles pass.
+- Large autonomous development simulations (`large_system_r1..r4`): up to 51 containers, 12 domains, 40 workers, 120 directives and 2,700 checklist items; all failures/violations zero, mailbox quarantine zero, SQLite integrity ok. Full matrix in `scripts/docker-test/README.md`.
+
 ## v0.0.1 — 2026-12-31
 
 First public offline-installable release of stayAlive for OpenCode v2.

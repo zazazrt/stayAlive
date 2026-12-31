@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "stayAlive",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "Long-term SQLite memory, autonomous worker loops and authorized encrypted collaboration for OpenCode agents",
   "type": "module",
   "license": "MIT",
@@ -16,7 +16,8 @@
     "docs",
     "CHANGELOG.md",
     "install-offline.sh",
-    "opencode.jsonc"
+    "opencode.jsonc",
+    "scripts"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
