@@ -461,3 +461,331 @@ test("collab encrypted envelope replay sliding window stays bounded under over 1
     B.store.close()
   }
 })
+
+test("collab conversation threading adds authenticated reply_to and thread-filtered history", () => {
+  const clock = { value: Date.now() }
+  const A = makeNode("talk-a", "", clock)
+  const B = makeNode("talk-b", "", clock)
+  try {
+    const invite = A.service.createInvite({
+      mode: "collab",
+      requestedCapabilities: ["message.send"],
+      offeredCapabilities: ["message.send"],
+    })
+    const pending = B.service.acceptInvite(invite.token)
+    const auth = B.service.authorizeInvite(pending.inviteId, { approve: true })
+    const completed = A.service.completeInvite(auth.responseToken)
+    const question = A.service.sendMessage({
+      linkId: completed.linkId,
+      type: "message",
+      payload: { text: "How is task X going?", role: "manager" },
+    })
+    assert.equal(question.replyTo, null)
+    assert.match(String(question.threadId), /^msg_[A-Za-z0-9_-]{8,64}$/)
+    const questionView = B.service.receiveEnvelopeToken(question.envelopeToken)
+    assert.equal(questionView.threadId, question.threadId)
+    assert.equal(questionView.replyTo, null)
+
+    const answer = B.service.sendMessage({
+      linkId: question.linkId,
+      type: "message",
+      payload: { text: "Halfway done; tests pending.", role: "worker" },
+      replyTo: question.messageId,
+    })
+    assert.equal(answer.replyTo, question.messageId)
+    assert.equal(answer.threadId, question.threadId)
+    const answerView = A.service.receiveEnvelopeToken(answer.envelopeToken)
+    assert.equal(answerView.threadId, question.threadId)
+    assert.equal(answerView.replyTo, question.messageId)
+    assert.deepEqual(A.service.listMessages({ threadId: question.threadId!, includePayload: true }).map((item) => item.messageId), [
+      answer.messageId,
+      question.messageId,
+    ])
+    assert.equal(A.service.listMessages({ threadId: question.threadId! }).length, 2)
+    assert.equal(A.service.listMessages({ threadId: question.threadId!, type: "message", direction: "inbound" }).length, 1)
+
+    expectCollabError(
+      () =>
+        B.service.sendMessage({
+          linkId: question.linkId,
+          type: "message",
+          payload: { text: "wrong thread" },
+          replyTo: question.messageId,
+          threadId: "thr_wrongabcdefghij",
+        }),
+      /thread_id does not match reply_to message thread/,
+    )
+    expectCollabError(
+      () =>
+        B.service.sendMessage({
+          linkId: question.linkId,
+          type: "message",
+          payload: { text: "unknown target" },
+          replyTo: "msg_unseenreplytarget123",
+        }),
+      /reply_to message not found locally/,
+    )
+    // Explicit older-directive reply fallback remains usable after message-history pruning.
+    const olderReply = B.service.sendMessage({
+      linkId: question.linkId,
+      type: "message",
+      payload: { text: "late follow-up" },
+      replyTo: "msg_unseenreplytarget123",
+      threadId: "msg_unseenreplytarget123",
+    })
+    assert.equal(olderReply.replyTo, "msg_unseenreplytarget123")
+    assert.equal(olderReply.threadId, "msg_unseenreplytarget123")
+  } finally {
+    A.store.close()
+    B.store.close()
+  }
+})
+
+test("auto.receive delivery requires explicit capability grant, preserves pending otherwise, persists rate limits and marks delivered", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "stayalive-collab-auto-unit-"))
+  const mailboxDir = path.join(dir, "mailbox")
+  const clock = { value: Date.now() }
+  const A = makeNode("auto-a", mailboxDir, clock)
+  const B = makeNode("auto-b", mailboxDir, clock)
+  try {
+    // Without auto.receive capability, mailbox messages remain pending until explicit get/sync only.
+    const C = makeNode("auto-c", mailboxDir, clock)
+    const D = makeNode("auto-d", mailboxDir, clock)
+    try {
+      assert.equal(B.service.hasAutoReceiveLinks(), false)
+      const noAutoInvite = C.service.createInvite({
+        mode: "collab",
+        requestedCapabilities: ["message.send"],
+        offeredCapabilities: ["message.send"],
+      })
+      const noAutoPending = D.service.acceptInvite(noAutoInvite.token)
+      const noAutoAuth = D.service.authorizeInvite(noAutoPending.inviteId, { approve: true })
+      const noAutoComplete = C.service.completeInvite(noAutoAuth.responseToken)
+      const plain = C.service.sendMessage({
+        linkId: noAutoComplete.linkId,
+        type: "message",
+        payload: { text: "manual only" },
+      })
+      assert.equal(D.service.hasAutoReceiveLinks(), false)
+      const plainSync = D.service.syncInbox()
+      assert.equal(plainSync.processed.length, 1)
+      assert.deepEqual(D.service.claimAutoDeliveries(), [])
+      assert.equal(
+        D.service.listMessages({ status: "pending", limit: 20 }).some((message) => message.messageId === plain.messageId),
+        true,
+      )
+
+      // Explicit signed capability grant enables authorized automatic delivery.
+      const autoInvite = A.service.createInvite({
+        mode: "collab",
+        requestedCapabilities: ["message.send", "auto.receive"],
+        offeredCapabilities: ["message.send", "auto.receive"],
+      })
+      const autoPending = B.service.acceptInvite(autoInvite.token)
+      const autoAuth = B.service.authorizeInvite(autoPending.inviteId, {
+        approve: true,
+        approvedRequestedCapabilities: ["message.send", "auto.receive"],
+        approvedOfferedCapabilities: ["message.send", "auto.receive"],
+      })
+      const autoComplete = A.service.completeInvite(autoAuth.responseToken)
+      assert.equal(A.service.hasAutoReceiveLinks(), true)
+      assert.equal(B.service.hasAutoReceiveLinks(), true)
+      const sentIds: string[] = []
+      for (let index = 0; index < 3; index++) {
+        sentIds.push(
+          A.service.sendMessage({
+            linkId: autoComplete.linkId,
+            type: "message",
+            payload: { text: `auto message ${index}` },
+          }).messageId,
+        )
+      }
+      assert.equal(B.service.syncInbox().processed.length, 3)
+      const firstBatch = B.service.claimAutoDeliveries(1, 2)
+      assert.equal(firstBatch.length, 1)
+      assert.equal(firstBatch[0].messageId, sentIds[0])
+      assert.equal(firstBatch[0].status, "read")
+      assert.match(String(firstBatch[0].note), /auto-delivered/)
+      assert.ok(firstBatch[0].payload)
+      const secondBatch = B.service.claimAutoDeliveries(2, 2)
+      assert.equal(secondBatch.length, 1, "hourly per-link rate limit caps delivery")
+      assert.equal(secondBatch[0].messageId, sentIds[1])
+      assert.deepEqual(B.service.claimAutoDeliveries(2, 2), [])
+      assert.equal(
+        B.service.listMessages({ status: "pending", limit: 20 }).some((message) => message.messageId === sentIds[2]),
+        true,
+        "rate-limited message remains pending for explicit access",
+      )
+      clock.value += 3_600_001
+      const afterWindow = B.service.claimAutoDeliveries(2, 2)
+      assert.equal(afterWindow.length, 1)
+      assert.equal(afterWindow[0].messageId, sentIds[2])
+      assert.deepEqual(B.service.claimAutoDeliveries(2, 2), [], "already delivered messages are never delivered twice")
+
+      // Revoked link immediately stops automatic delivery while preserving pending state.
+      const sentAfterRevoke = A.service.sendMessage({
+        linkId: autoComplete.linkId,
+        type: "message",
+        payload: { text: "arrived before local revoke" },
+      })
+      // Local revocation stops automatic delivery before decrypting/claiming the queued envelope.
+      B.service.syncInbox()
+      const sentAfterRevoke2 = A.service.sendMessage({
+        linkId: autoComplete.linkId,
+        type: "message",
+        payload: { text: "arrived before local revoke 2" },
+      })
+      assert.ok(sentAfterRevoke2.messageId.length > 8)
+      B.service.revokeLink(autoComplete.linkId, "stop auto delivery")
+      assert.equal(B.service.hasAutoReceiveLinks(), false)
+      const afterRevokeSync = B.service.syncInbox()
+      assert.equal(afterRevokeSync.processed.length, 0, "revoked link rejects newly arriving envelopes at decrypt")
+      assert.equal(afterRevokeSync.rejectedFiles.length, 1)
+      assert.deepEqual(B.service.claimAutoDeliveries(), [])
+      assert.equal(
+        B.service.listMessages({ status: "pending", limit: 20 }).some((message) => message.messageId === sentAfterRevoke.messageId),
+        true,
+      )
+    } finally {
+      C.store.close()
+      D.store.close()
+    }
+  } finally {
+    A.store.close()
+    B.store.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("collab message history storage is bounded by both message count and total payload characters", () => {
+  const clock = { value: Date.now() }
+  const A = makeNode("bounded-a", "", clock, { maxMessages: 50 })
+  const B = makeNode("bounded-b", "", clock, { maxMessages: 50 })
+  try {
+    const invite = A.service.createInvite({
+      mode: "collab",
+      requestedCapabilities: ["message.send"],
+      offeredCapabilities: ["message.send"],
+    })
+    const pending = B.service.acceptInvite(invite.token)
+    const auth = B.service.authorizeInvite(pending.inviteId, { approve: true })
+    const completed = A.service.completeInvite(auth.responseToken)
+    const bigText = "x".repeat(5000)
+    for (let index = 0; index < 60; index++) {
+      clock.value += 1
+      const sent = A.service.sendMessage({
+        linkId: completed.linkId,
+        type: "message",
+        payload: { index, text: bigText },
+      })
+      B.service.receiveEnvelopeToken(sent.envelopeToken)
+    }
+    const messagesA = A.service.listMessages({ limit: 200 })
+    const messagesB = B.service.listMessages({ limit: 200 })
+    assert.ok(messagesA.length >= 1 && messagesA.length < 50)
+    assert.ok(messagesB.length >= 1 && messagesB.length < 50)
+    assert.equal(messagesA.length, messagesB.length)
+    const rawStateSize = (B.store.getMeta("collab.state.v1") ?? "").length
+    assert.ok(rawStateSize < 300000, `state should stay bounded, got ${rawStateSize}`)
+    assert.ok(messagesB[0].messageId.length > 8)
+    assert.ok((messagesB[0].payloadPreview ?? "").length <= 223)
+  } finally {
+    A.store.close()
+    B.store.close()
+  }
+})
+
+test("auto.receive idle batching prevents pending mailbox flood loss under tight maxMessages and hourly quotas", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "stayalive-collab-auto-flood-"))
+  const mailboxDir = path.join(dir, "mailbox")
+  const clock = { value: Date.now() }
+  const A = makeNode("flood-a", mailboxDir, clock, { maxMessages: 20 })
+  const B = makeNode("flood-b", mailboxDir, clock, { maxMessages: 20 })
+  try {
+    const invite = A.service.createInvite({
+      mode: "collab",
+      requestedCapabilities: ["message.send", "auto.receive"],
+      offeredCapabilities: ["message.send", "auto.receive"],
+    })
+    const pending = B.service.acceptInvite(invite.token)
+    const auth = B.service.authorizeInvite(pending.inviteId, {
+      approve: true,
+      approvedRequestedCapabilities: ["message.send", "auto.receive"],
+      approvedOfferedCapabilities: ["message.send", "auto.receive"],
+    })
+    const completed = A.service.completeInvite(auth.responseToken)
+    const total = 31
+    for (let index = 0; index < total; index++) {
+      clock.value += 1
+      A.service.sendMessage({ linkId: completed.linkId, type: "message", payload: { text: `burst-${index}` } })
+    }
+    const deliveredIds = new Set<string>()
+    let idleRounds = 0
+    while (deliveredIds.size < total && idleRounds < 80) {
+      const capacity = B.service.canClaimAutoDeliveries(6)
+      if (!capacity) {
+        clock.value += 3_600_001
+        continue
+      }
+      idleRounds += 1
+      B.service.syncInbox({ maxFiles: 3 })
+      const delivered = B.service.claimAutoDeliveries(3, 6)
+      assert.equal(delivered.length <= 3, true)
+      for (const message of delivered) {
+        assert.equal(deliveredIds.has(message.messageId), false, "auto delivery must be exactly-once")
+        deliveredIds.add(message.messageId)
+      }
+    }
+    assert.equal(deliveredIds.size, total, `all ${total} authorized messages delivered without maxMessages loss`)
+    assert.equal(B.service.listMessages({ status: "pending", limit: 200 }).length, 0)
+    const extraIdle = B.service.syncInbox({ maxFiles: 3 })
+    assert.equal(extraIdle.processed.length, 0)
+    assert.deepEqual(B.service.claimAutoDeliveries(3, 6), [])
+    assert.ok(idleRounds >= Math.ceil(total / 3))
+    assert.equal(B.service.listMessages({ limit: 200 }).length <= 20, true)
+  } finally {
+    A.store.close()
+    B.store.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("failed auto-delivery injection can restore authorized messages safely for retry without duplicating unrelated state", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "stayalive-collab-auto-restore-"))
+  const mailboxDir = path.join(dir, "mailbox")
+  const clock = { value: Date.now() }
+  const A = makeNode("restore-a", mailboxDir, clock)
+  const B = makeNode("restore-b", mailboxDir, clock)
+  try {
+    const invite = A.service.createInvite({
+      mode: "collab",
+      requestedCapabilities: ["message.send", "auto.receive"],
+      offeredCapabilities: ["message.send", "auto.receive"],
+    })
+    const pending = B.service.acceptInvite(invite.token)
+    const auth = B.service.authorizeInvite(pending.inviteId, {
+      approve: true,
+      approvedRequestedCapabilities: ["message.send", "auto.receive"],
+      approvedOfferedCapabilities: ["message.send", "auto.receive"],
+    })
+    const completed = A.service.completeInvite(auth.responseToken)
+    const sent = A.service.sendMessage({ linkId: completed.linkId, type: "message", payload: { text: "retry me" } })
+    B.service.syncInbox()
+    const first = B.service.claimAutoDeliveries(2, 10)
+    assert.equal(first.length, 1)
+    assert.equal(B.service.restoreAutoDeliveries([sent.messageId]), 1)
+    const afterRestore = B.service.listMessages({ status: "pending", limit: 10 })
+    assert.equal(afterRestore.length, 1)
+    assert.match(String(afterRestore[0].note), /retry pending/)
+    assert.equal(B.service.restoreAutoDeliveries(["msg_nonexistent12345"]), 0)
+    const second = B.service.claimAutoDeliveries(2, 10)
+    assert.equal(second.length, 1)
+    assert.equal(second[0].messageId, sent.messageId)
+    assert.equal(B.service.confirmAutoDeliveries([sent.messageId]), 1)
+    assert.equal(B.service.restoreAutoDeliveries([sent.messageId]), 0, "confirmed successful injection cannot be restored into duplicate delivery")
+  } finally {
+    A.store.close()
+    B.store.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

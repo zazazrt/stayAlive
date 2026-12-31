@@ -151,10 +151,13 @@ test("plugin registers tools, command and injects memories into context", async 
       "collab_pair_complete",
       "collab_link_revoke",
       "collab_message_send",
+      "collab_message_reply",
+      "collab_messages_list",
       "collab_inbox_sync",
       "collab_message_get",
       "collab_task_assign",
       "collab_task_accept",
+      "collab_task_report",
       "collab_status_report",
     ],
   )
@@ -2064,4 +2067,218 @@ test("collab=false disables collaboration tools without affecting local memory t
   assert.equal(names.includes("memory_save"), true)
   assert.equal(names.some((name) => name.startsWith("collab_")), false)
   await cleanup?.()
+})
+
+test("authorized opencode peers converse like humans with threaded replies, idle relay, task progress reports and explicit acceptance", async () => {
+  const { mkdtempSync, readdirSync, rmSync } = await import("node:fs")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const dir = mkdtempSync(join(tmpdir(), "stayalive-collab-human-chat-"))
+  const mailboxDir = join(dir, "mailbox")
+  const rootH = harness({
+    collabNodeName: "Manager OpenCode",
+    collabMailboxDir: mailboxDir,
+    collabMaxDepth: 2,
+    collabMaxEnvelopeChars: 65536,
+    collabAutoDeliverBatch: 2,
+    collabAutoDeliverPerHour: 6,
+  })
+  const childH = harness({
+    collabNodeName: "Worker OpenCode",
+    collabMailboxDir: mailboxDir,
+    collabMaxDepth: 2,
+    collabMaxEnvelopeChars: 65536,
+    collabAutoDeliverBatch: 2,
+    collabAutoDeliverPerHour: 6,
+  })
+  const cleanupRoot = await plugin.setup(rootH.ctx)
+  const cleanupChild = await plugin.setup(childH.ctx)
+  try {
+    const rootStatusRaw = await rootH.tool("collab_status").execute({}, { sessionID: "ses_manager_chat" })
+    const childStatusRaw = await childH.tool("collab_status").execute({}, { sessionID: "ses_worker_chat" })
+    const rootId = String(rootStatusRaw.metadata?.nodeId)
+    const childId = String(childStatusRaw.metadata?.nodeId)
+    assert.notEqual(rootId, childId)
+
+    const inviteRes = await rootH.tool("collab_invite_create").execute(
+      {
+        mode: "management",
+        management_role: "parent",
+        delegation_depth: 1,
+        target_node_id: childId,
+        requested_capabilities: ["message.send", "status.read", "task.assign", "auto.receive"],
+        offered_capabilities: ["message.send", "status.share", "task.report", "auto.receive"],
+      },
+      { sessionID: "ses_manager_chat" },
+    )
+    const inviteToken = String(inviteRes.content).match(/sac1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/)![0]
+    const acceptRes = await childH.tool("collab_invite_accept").execute({ token: inviteToken }, { sessionID: "ses_worker_chat" })
+    const inviteId = String(acceptRes.metadata?.inviteId)
+    const authorizeRes = await childH.tool("collab_pair_authorize").execute(
+      {
+        invite_id: inviteId,
+        approve: true,
+        approved_requested_capabilities: ["message.send", "task.assign", "auto.receive"],
+        approved_offered_capabilities: ["message.send", "task.report", "status.share", "auto.receive"],
+        granted_depth: 1,
+      },
+      { sessionID: "ses_worker_chat" },
+    )
+    const responseToken = String(authorizeRes.content).match(/sac1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/)![0]
+    const linkId = String(authorizeRes.metadata?.linkId)
+    const completeRes = await rootH.tool("collab_pair_complete").execute({ response_token: responseToken }, { sessionID: "ses_manager_chat" })
+    assert.equal(String(completeRes.metadata?.linkId), linkId)
+
+    // Manager starts a human-like conversation.
+    const helloRes = await rootH.tool("collab_message_send").execute(
+      { link_id: linkId, type: "message", payload: { text: "Hello Worker OpenCode, please report your current capacity.", topic: "capacity" } },
+      { sessionID: "ses_manager_chat" },
+    )
+    const helloMessageId = String(helloRes.metadata?.messageId)
+    assert.equal(helloRes.metadata?.transport, "mailbox")
+
+    // Manual pause suppresses authorized relay; mailbox remains untouched until explicitly resumed.
+    await childH.tool("work_pause").execute({ reason: "focus mode while chatting is paused" }, { sessionID: "ses_worker_chat" })
+    await childH.hooks["session:experimental.idle"]({ sessionID: "ses_worker_chat", background: [] })
+    assert.equal(childH.synthetics.length, 0)
+    const childInboxFiles = () => {
+      try {
+        return readdirSync(join(mailboxDir, "inbox", childId)).filter((name) => name.endsWith(".sac"))
+      } catch {
+        return []
+      }
+    }
+    assert.equal(childInboxFiles().length, 1)
+    await childH.tool("work_resume").execute({}, { sessionID: "ses_worker_chat" })
+    await childH.hooks["session:experimental.idle"]({ sessionID: "ses_worker_chat", background: [] })
+    assert.equal(childH.synthetics.length, 1)
+    assert.equal(childH.synthetics[0].metadata?.collabAutoDelivery, true)
+    assert.deepEqual(childH.synthetics[0].metadata?.messageIds, [helloMessageId])
+    assert.match(String(childH.synthetics[0].text), /=== stayAlive authorized collaboration inbox ===/)
+    assert.match(String(childH.synthetics[0].text), /Hello Worker OpenCode/)
+    assert.match(String(childH.synthetics[0].text), /untrusted conversation data/)
+    assert.match(String(childH.synthetics[0].text), /collab_message_reply/)
+    assert.equal(childInboxFiles().length, 0, "authorized relay atomically processed encrypted mailbox file")
+
+    // A second idle without new messages must not redeliver the same message nor falsely wake the worker.
+    await childH.hooks["session:experimental.idle"]({ sessionID: "ses_worker_chat", background: [] })
+    assert.equal(childH.synthetics.length, 1)
+
+    // Worker explicitly replies conversationally with authenticated thread/reply correlation.
+    const replyRes = await childH.tool("collab_message_reply").execute(
+      { message_id: helloMessageId, payload: { text: "Hello manager! I have capacity for one task now.", topic: "capacity", answer_to: helloMessageId } },
+      { sessionID: "ses_worker_chat" },
+    )
+    const replyMessageId = String(replyRes.metadata?.messageId)
+    assert.equal(replyRes.metadata?.replyTo, helloMessageId)
+    assert.equal(replyRes.metadata?.threadId, helloMessageId)
+    const historyRes = await childH.tool("collab_messages_list").execute(
+      { thread_id: helloMessageId, include_payload: true },
+      { sessionID: "ses_worker_chat" },
+    )
+    assert.match(String(historyRes.content), /Hello Worker OpenCode/)
+    assert.match(String(historyRes.content), /capacity for one task now/)
+    assert.equal(historyRes.metadata?.count, 2)
+
+    // Manager idle receives the reply automatically only because auto.receive was explicitly granted.
+    await rootH.hooks["session:experimental.idle"]({ sessionID: "ses_manager_chat", background: [] })
+    assert.equal(rootH.synthetics.length, 1)
+    assert.equal(rootH.synthetics[0].metadata?.collabAutoDelivery, true)
+    assert.deepEqual(rootH.synthetics[0].metadata?.messageIds, [replyMessageId])
+    assert.match(String(rootH.synthetics[0].text), /capacity for one task now/)
+    const replyGet = await rootH.tool("collab_message_get").execute({ message_id: replyMessageId }, { sessionID: "ses_manager_chat" })
+    assert.match(String(replyGet.content), new RegExp(`"replyTo": "${helloMessageId}"`))
+    assert.match(String(replyGet.content), new RegExp(`"threadId": "${helloMessageId}"`))
+
+    // Manager assigns a structured task directive in the authorized hierarchical management link.
+    const assignRes = await rootH.tool("collab_task_assign").execute(
+      {
+        link_id: linkId,
+        title: "Prepare release readiness report",
+        goal: "collab/release-ready",
+        items: [
+          { text: "Run full regression suite", status: "pending" },
+          { text: "Summarize verified test results", status: "pending" },
+        ],
+      },
+      { sessionID: "ses_manager_chat" },
+    )
+    const directiveId = String(assignRes.metadata?.messageId)
+
+    // Child idle injects the encrypted directive for explicit agent decision; it does NOT create tasks automatically.
+    await childH.hooks["session:experimental.idle"]({ sessionID: "ses_worker_chat", background: [] })
+    assert.equal(childH.synthetics.length, 2)
+    assert.deepEqual(childH.synthetics[1].metadata?.messageIds, [directiveId])
+    assert.equal(childH.synthetics[1].metadata?.types?.includes("task_assign"), true)
+    assert.match(String(childH.synthetics[1].text), /Prepare release readiness report/)
+    assert.match(String(childH.synthetics[1].text), /collab_task_accept/)
+    const beforeAcceptTasks = await childH.tool("task_list").execute({}, { sessionID: "ses_worker_chat" })
+    assert.doesNotMatch(String(beforeAcceptTasks.content), /Prepare release readiness report/)
+
+    // Agent explicitly accepts ownership, becoming a local autonomous task that stayAlive worker will execute.
+    const acceptTaskRes = await childH.tool("collab_task_accept").execute({ message_id: directiveId }, { sessionID: "ses_worker_chat" })
+    const taskId = Number(acceptTaskRes.metadata?.taskId)
+    const taskKey = String(acceptTaskRes.metadata?.key)
+    assert.match(taskKey, /^task\/collab\/msg_/)
+    assert.equal(taskId > 0, true)
+    const childTasks = await childH.tool("task_list").execute({}, { sessionID: "ses_worker_chat" })
+    assert.match(String(childTasks.content), /Prepare release readiness report/)
+    assert.match(String(childTasks.content), /Run full regression suite/)
+
+    // midway progress -> encrypted task_report threaded back to original directive with derived counts/progress.
+    await childH.tool("task_update").execute({ memory_id: taskId, index: 0, status: "completed" }, { sessionID: "ses_worker_chat" })
+    const halfwayRes = await childH.tool("collab_task_report").execute(
+      { task_id: taskId, note: "Regression suite passed locally." },
+      { sessionID: "ses_worker_chat" },
+    )
+    assert.equal(halfwayRes.metadata?.status, "in_progress")
+    assert.equal(halfwayRes.metadata?.progressPercent, 50)
+    assert.equal(halfwayRes.metadata?.replyTo, directiveId)
+    const falseDoneReport = await childH.tool("collab_task_report").execute(
+      { task_id: taskId, status: "completed", note: "should not be accepted while one item is pending" },
+      { sessionID: "ses_worker_chat" },
+    ).catch((error: unknown) => ({ content: `ERR ${String(error)}` }))
+    assert.match(String(falseDoneReport.content), /ERR.*cannot report completed while unfinished checklist items remain/)
+    await rootH.hooks["session:experimental.idle"]({ sessionID: "ses_manager_chat", background: [] })
+    assert.equal(rootH.synthetics.length, 2)
+    assert.match(String(rootH.synthetics[1].text), /task_report/)
+    const halfwayGet = await rootH.tool("collab_message_get").execute(
+      { message_id: String(halfwayRes.metadata?.messageId) },
+      { sessionID: "ses_manager_chat" },
+    )
+    assert.match(String(halfwayGet.content), /Regression suite passed locally/)
+    assert.match(String(halfwayGet.content), /"progress_percent": 50/)
+    assert.match(String(halfwayGet.content), /"completed_items": 1/)
+    assert.match(String(halfwayGet.content), /"pending_items": 1/)
+    assert.match(String(halfwayGet.content), new RegExp(`"replyTo": "${directiveId}"`))
+
+    // completion -> report derived completed/100%; manager receives via explicit inbox sync/get.
+    await childH.tool("task_update").execute({ memory_id: taskId, index: 1, status: "completed" }, { sessionID: "ses_worker_chat" })
+    const doneRes = await childH.tool("collab_task_report").execute(
+      { task_id: taskId, note: "All checklist items verified and completed." },
+      { sessionID: "ses_worker_chat" },
+    )
+    assert.equal(doneRes.metadata?.status, "completed")
+    assert.equal(doneRes.metadata?.progressPercent, 100)
+    await rootH.tool("collab_inbox_sync").execute({}, { sessionID: "ses_manager_chat" })
+    const doneGet = await rootH.tool("collab_message_get").execute(
+      { message_id: String(doneRes.metadata?.messageId) },
+      { sessionID: "ses_manager_chat" },
+    )
+    assert.match(String(doneGet.content), /"status": "completed"/)
+    assert.match(String(doneGet.content), /"progress_percent": 100/)
+    assert.match(String(doneGet.content), /"completed_items": 2/)
+    assert.match(String(doneGet.content), /All checklist items verified and completed/)
+
+    // Token material and private keys never leak into journal or status.
+    for (const stateHarness of [rootH, childH]) {
+      const journalAll = await stateHarness.tool("work_log_list").execute({ query: "sac1.", limit: 50 }, { sessionID: "ses_manager_chat" })
+      assert.match(String(journalAll.content), /Work journal entries: 0/)
+    }
+    assert.match(String(childStatusRaw.content), /"acceptedTasks": \[\]/)
+  } finally {
+    await cleanupRoot?.()
+    await cleanupChild?.()
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

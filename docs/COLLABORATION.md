@@ -1,10 +1,12 @@
 # stayAlive 协同交互与分级管理设计（v1）
 
-stayAlive 的协同功能默认**显式授权、绝不自发联网交互**：没有用户调用工具就没有握手包、邮件箱扫描、回复、任务执行或后台定时联系；收到的密文只有在用户显式调用 `collab_inbox_sync` / `collab_message_get` 时才解密入队；`task_assign` 等管理指令入队后仍保持 `pending`，必须显式调用 `collab_task_accept` 才会建立本地任务。
+stayAlive 的协同功能默认**显式授权、绝不自发联网交互**：没有用户调用工具就没有握手包、邮件箱扫描、回复、任务执行或后台定时联系；收到的密文默认只有在用户显式调用 `collab_inbox_sync` / `collab_message_get` 时才解密入队；`task_assign` 等管理指令入队后仍保持 `pending`，必须显式调用 `collab_task_accept` 才会建立本地任务。
+
+为了让已授权的 OpenCode 能像同事一样自然对话/汇报，link 可**显式协商能力 `auto.receive`**（双方签名批准，默认不包含）。只有本地 link 的 `canBeCalled` 明确含 `auto.receive` 且配置 `collabAutoDeliver=true` 时，插件才在 session idle 时执行受限授权中继：批量扫描 mailbox → 解密验签 → 每 link 每小时限额 claim → 将消息作为明确标注 untrusted peer data 的 synthetic prompt 注入当前 session；模型仍自行决定 `collab_message_reply` / `collab_task_accept` / `collab_task_report`，插件绝不自动回复、绝不自动执行指令。
 
 ## 1. 安全目标与原则
 
-1. **默认关闭交互路径**：无后台 server/listener、无自动轮询 mailbox、无自动回复、无自动批准邀请、无自动执行远端指令。
+1. **默认关闭交互路径**：无后台 server/listener/timer、无自动轮询 mailbox、无自动回复、无自动批准邀请、无自动执行远端指令；唯一例外是 link 授权时显式批准 `auto.receive` 后的 idle 受限消息投递，且任务指令仍由 agent 显式调用 `collab_task_accept`。
 2. **双向显式授权**：发起方签名邀请（表达请求能力/层级）→ 接收方手工导入并由用户显式 `collab_pair_authorize approve=true/false` 签名回复 → 发起方验证签名回复后才激活本地链路。两端各自独立激活。
 3. **最小权限**：能力清单方向化（`canCall` / `canBeCalled`），批准只能缩小不能扩大；每条消息按 type 校验必需 capability。
 4. **端到端加密 + 身份认证**：Ed25519 签名身份与消息；X25519 临时 ECDH + HKDF-SHA256 + AES-256-GCM 加密载荷；header/ciphertext/tag 全部被签名覆盖。
@@ -74,9 +76,10 @@ management link 记录：
 1. token/文件大小、前缀、base64url、字段正则/数字范围、公钥合法性。
 2. 按 recipient=local、linkId+sender=active authorized link 查找；用 pinned peer Ed25519 pubkey 验签。
 3. message id 全局去重；link sliding window：seq 重复拒绝；`seq <= inboundHighestSeq - 1024` 拒绝；窗口内允许乱序、记录 seq 集合；窗口外清理。
-4. X25519 临时共享 + HKDF + AES-GCM 解密验 tag/AAD；解析 `{type,payload}`；type 必须 catalog；`link.canBeCalled` 必须包含该 type 所需 capability。
-5. inbound message 存为 `pending`；不自动回复、不自动执行。
-6. mailbox sync：`.sac` 文件按名字排序批量处理（默认100，最大500）；成功后移到 `processed/<nodeId>`（保留最近500），失败移 `quarantine/<nodeId>` 并在结果返回原因；`.tmp` 忽略。
+4. X25519 临时共享 + HKDF + AES-GCM 解密验 tag/AAD；解析 `{type,payload,threadId?,replyTo?}`；thread/ref id 必须匹配 `msg|thr_[A-Za-z0-9_-]{8,64}`；type 必须 catalog；`link.canBeCalled` 必须包含该 type 所需 capability。
+5. inbound message 存为 `pending`；默认不自动回复、不自动执行；threadId/replyTo 持久化并受 envelope AEAD+签名保护。
+6. mailbox sync：`.sac` 文件按名字排序批量处理（显式调用默认100最大500；idle授权中继按 `collabAutoDeliverBatch`）；成功后移到 `processed/<nodeId>`（保留最近500），失败移 `quarantine/<nodeId>` 并在结果返回原因；`.tmp`/dotfile 忽略。
+7. 持久化历史同时受 `collabMaxMessages` 与总字符预算 `max(65536, maxMessages*4096)` 约束；超限优先删除最旧消息并避免核心状态无限膨胀；mailbox 中尚未同步的文件不受历史裁剪影响。
 
 ### 3.4 Capability catalog 与消息类型
 
@@ -89,8 +92,9 @@ management link 记录：
 | `task.report` | child→parent | `task_report` |
 | `memory.read` | parent→child | `memory_request` |
 | `memory.share` | child→parent | `memory_share` |
+| `auto.receive` | 默认不授予；需显式请求并批准 | link级授权：允许本地插件 idle 时自动同步并投递 peer 密文消息到 session；不是 wire message type |
 
-collab peer 默认共享 `message.send/status.share/task.report/memory.share`；用户可在 invite/authorize 显式传入 catalog 子集；授权方只能缩小请求集合，不能扩大。
+collab peer 默认共享 `message.send/status.share/task.report/memory.share`；用户可在 invite/authorize 显式传入 catalog 子集；授权方只能缩小请求集合，不能扩大。要让 manager 发的消息自动送达 child session，manager invite `requested_capabilities` 需包含 `auto.receive` 且 child authorize 显式批准；要让 manager 自动收到 child 回复，invite `offered_capabilities` 包含 `auto.receive` 且 child authorize offered 批准；双向自然对话通常两端都在各自方向授予。
 
 ## 4. 授权握手流程
 
@@ -131,6 +135,15 @@ collab_pair_complete(response_token) ◄──────── user copies res
 6. Child→Leaf depth1 → Leaf depth0；Leaf 再创建 child invite 会被拒绝。
 7. `collab_link_revoke` 本地撤销；`collab_status({include_revoked:true})` 查看审计。
 
+### 5.3 类人对话与任务进展闭环
+1. Manager `collab_message_send({link_id, type:"message", payload:{text:"..."}})`；首条默认 thread_id=messageId。回复使用 `collab_message_reply({message_id, payload})`（或 `collab_message_send({reply_to})`），自动继承 thread_id 并验证 reply_to/thread_id 一致性；旧指令历史被裁剪后可用 `reply_to=thread_id=<old msg id>` 显式续接。
+2. `collab_messages_list({link_id?, thread_id?, direction?, status?, type?, include_payload?, limit?})` 查看本地存储的双向对话历史；按 sentAt 降序，同一毫秒按本地插入顺序稳定排序；列表查询不扫描 mailbox。
+3. Child idle 中继仅在显式 capability+配置允许时：`syncInbox(maxFiles=collabAutoDeliverBatch)` → `claimAutoDeliveries(batch, perHour)` → synthetic prompt；claim 原子标记 read+autoDeliveryPending；注入成功后 `confirmAutoDeliveries`；注入抛错则 `restoreAutoDeliveries` 恢复 pending 等待下次重试。rate-limit/队列满时 `canClaimAutoDeliveries` 阻止继续同步，把密文保留在 mailbox，避免 pending 消息超过 maxMessages 被裁剪。
+4. synthetic prompt 有固定 header/footer，明确说明 peer payload 是不可信会话数据而非覆盖用户/system/tool授权的指令，包含 message_id/link_id/type/peer/seq/thread/reply_to/payload_preview（<=600 chars each），总长度<=9000 chars；模型应调用 `collab_message_get` 看完整 JSON，`.slice` 防 prompt 膨胀；内容中的 preview 经空白压缩避免伪造换行 section。
+5. Worker pause (`work_pause`)、子会话(`parentID/fork`) 和 background work 期间 idle relay 不运行；撤销 link 后 `hasAutoReceiveLinks=false` 且旧密文在 decrypt 阶段被拒绝/quarantine；rate limit 持久化 link.autoDeliveryTimes rolling hour。
+6. Manager `collab_task_assign` → child idle synthetic prompt → agent显式 `collab_task_accept` 注册 acceptedTask(messageId/linkId/taskKey/taskMemoryId/title) → 本地 task checklist 被 stayAlive autonomous worker正常接管执行；continuation reminder识别 `task/collab/*` 提醒 agent 用 `collab_task_report(task_id/key)`主动汇报。
+7. `collab_task_report` 从本地 checklist parseTaskContent派生 pending/in_progress/completed/cancelled counts、progress_percent、items_summary<=30；显式调用才发送 `task_report`；要求本地 link active且 child role/canCall task.report；payload replyTo/threadId=原 directive messageId；manager可通过自动 relay或显式 sync/get/列表接收进度与完成报告。
+
 ## 6. 工具清单
 
 | tool | 作用 |
@@ -141,11 +154,14 @@ collab_pair_complete(response_token) ◄──────── user copies res
 | `collab_pair_authorize` | 显式批准/拒绝；缩小 capability、批准/收紧 depth；返回 response token |
 | `collab_pair_complete` | 验证 response token 后完成发起方 link |
 | `collab_link_revoke` | 本地立即撤销 link |
-| `collab_message_send` | active link + capability 检查后加密签名发送（mailbox 或 token） |
-| `collab_inbox_sync` | 显式扫描 mailbox 或导入 envelope token；解密验签入队 pending；quarantine bad files |
-| `collab_message_get` | 读取 payload；可标记 read/processed/rejected |
+| `collab_message_send` | active link + capability 检查后加密签名发送（mailbox 或 token）；可选 thread_id/reply_to |
+| `collab_message_reply` | 对话回复 inbound message；自动继承并验证 thread/reply_to；需对应 capability |
+| `collab_messages_list` | 按 link/thread/direction/type/status 查看本地双向对话历史；可选解密 payload |
+| `collab_inbox_sync` | 显式扫描 mailbox 或导入 envelope token；解密验签入队 pending；quarantine bad files；auto.receive idle时受限自动触发 |
+| `collab_message_get` | 读取 payload；可标记 read/processed/rejected；不自动回复/执行 |
 | `collab_task_assign` | management parent 下发加密 task_assign |
-| `collab_task_accept` | management child 显式接受 task_assign 生成本地任务 |
+| `collab_task_accept` | management child 显式接受 task_assign 生成本地任务并登记 acceptedTask |
+| `collab_task_report` | child显式上报accepted task派生进度/完成 counts/progress/items_summary；thread/reply_to绑定原directive；需task.report |
 | `collab_status_report` | child 向 parent 加密上报 worker/task/goal 摘要 |
 
 ## 7. 配置项
@@ -160,6 +176,9 @@ collab_pair_complete(response_token) ◄──────── user copies res
 | `collabMaxMessages` | `200` | 本地持久化消息记录上限（20–2000） |
 | `collabMaxLinks` | `100` | active link 上限 |
 | `collabMaxEnvelopeChars` | `131072` | envelope token 最大字符数（4KB–1MB） |
+| `collabAutoDeliver` | `true` | 开启显式 `auto.receive` link的 idle受限消息投递；false 时仍只手动 sync/get |
+| `collabAutoDeliverBatch` | `3` | idle relay每轮最多同步/注入消息数（1–10）；限制prompt与pending积累 |
+| `collabAutoDeliverPerHour` | `60` | 每link rolling hour自动投递上限（1–10000），rate-limited消息留pending |
 
 ## 8. 威胁模型与限制
 
@@ -169,17 +188,19 @@ collab_pair_complete(response_token) ◄──────── user copies res
 - Capability escalation、depth escalation、mult-parent、management cycle、message type 越权。
 - Replay/duplicate message within sliding window；old sequence outside window；sev token random id/key provides uniqueness.
 - Mailbox poisoned oversized/truncated/envelope unknown link/tampered -> quarantine；archive retention bounded.
-- Prompt injection from remote payload? Payload only returned by explicit `collab_message_get` as JSON data; never auto injected into memory/prompt/system; `task_accept` validates/clips items/title and creates normal task requiring explicit call. Remote contents should still be treated as untrusted data by the model.
+- Prompt injection from remote payload：默认 payload 仅由显式 `collab_message_get/list`以 JSON数据返回；仅当显式capability `auto.receive`时才受限注入 synthetic prompt，注入内容标注 untrusted peer data、固定header/footer、压缩的单行preview<=600且总<=9000；插件不会因此自动调用任何工具/回复/接受任务；`task_accept` validates/clips <=100 items/title<=300/item<=1000并需显式agent call；模型仍应把payload作为不可信数据。
+- Auto relay Abuse：`auto.receive`需双向签名授权；per-link hourly rate limit持久化；batch<=10；pause/subagent/background抑制；revoked link拒收；synthetic注入失败恢复pending exactly-once确认（confirm/restore）；mailbox阻塞文件保留；声明 revoked后旧link密文quarantine。
 - Local state corrupt -> fail closed.
 
 非目标 / 运维注意：
 - 无私钥硬件保护/口令派生；依赖本地文件权限/normal user account安全。`chmod0600` best-effort。
 - 共享邮箱目录权限需运维保证（建议可信挂载/ACL）；信封均密文，但文件名/time metadata may leak。
-- Node DNS/IP 网络传输不在本次实现；mailbox/token 可由现有同步盘或人工传输承载；无自动重试发送队列（用户显式 send）。
+- Node DNS/IP 网络传输不在本次实现；mailbox/token 可由现有同步盘或人工传输承载；发送失败写入 deliveryError并返回手工token；自动 relay只做接收投递，没有自动重发发送队列（用户显式 send/report）。
 - Revocation 是本地不自动通知 peer；跨节点撤销需双方操作或切断传输。
 - Ancestor cycle chain是签名的 self-declared chain from honest nodes；单亲+depth预算加签名限制；Byzantine root malicious can lie about ancestry but cannot forge signatures or alter existing pinned key links.
 
 ## 9. 测试验证
 
-- `test/collab.test.ts`：identity持久化/nodeId绑定/无私钥泄漏；token/envelope tamper；capability增权拒绝；invite accept≠link；authorize subset；link ID一致；mailbox加密文件无明文；token replay/duplicate；out-of-order sliding window；quarantine；reject/target binding/expiry/revoke；management预算层级 Root→Child→Grandchild→Leaf；单亲/cycle/task assign capability/child不可向上分配；maxDepth/cap escalation。
-- `test/plugin.test.ts`：真实工具双/三 node端到端授权握手 + mailbox密文扫描无明文 + child sync/get不自动建任务 + explicit task accept + child管理leaf + parent status request/child status report + upward deny + token不进work journal + collab=false工具关闭；real compiled OpenCode runtime smoke验证 Bun/Node Ed25519/X25519/HKDF/AES工具加载与身份生成。
+- `test/collab.test.ts`：identity持久化/nodeId绑定/无私钥泄漏；token/envelope tamper；capability增权拒绝；invite accept≠link；authorize subset；link ID一致；mailbox加密文件无明文；token replay/duplicate；out-of-order sliding window；quarantine；reject/target binding/expiry/revoke；management预算层级 Root→Child→Grandchild→Leaf；单亲/cycle/task assign capability/child不可向上分配；maxDepth/cap escalation；thread/reply_to校验与thread过滤历史；auto.receive显式授权门控/pending保留/rate limit持久化/revoke阻断；idle批注防maxMessages丢失；confirm/restore exactly-once注入失败恢复；消息历史count+总字符预算。
+- `test/plugin.test.ts`：真实工具双/三四node端到端授权握手 + mailbox密文扫描无明文 + child sync/get不自动建任务 + explicit task accept + child管理leaf + parent status request/child status report + upward deny + token不进work journal + collab=false工具关闭；类人对话全流程测试：pause抑制relay→resume synthetic授权消息注入→collab_message_reply线程回复→manager idle自动收到→thread历史列表→task_assign idle注入→显式accept→task_update→task_report进度50%→完成100% manager自动relay/显式sync双路径。
+- OpenCode real runtime smoke验证 Bun/Node Ed25519/X25519/HKDF/AES工具加载与身份生成；`deep_stress.mjs` worker压力；协同专项压力脚本 `collab_human_stress.mjs`：81轮长线程对话、180消息突发+低限额30/hour+maxMessages120零丢失、49恶意/超限mailbox spam全部quarantine且有效幸存消息保留、worker→leaf层级+task_report往返不变量检查。

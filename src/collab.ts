@@ -40,6 +40,7 @@ export const COLLAB_CAPABILITY_CATALOG = [
   "task.report",
   "memory.read",
   "memory.share",
+  "auto.receive",
 ] as const
 export type CollabCapability = (typeof COLLAB_CAPABILITY_CATALOG)[number]
 
@@ -123,6 +124,7 @@ interface CollabLinkRecord {
   outboundSeq: number
   inboundHighestSeq: number
   inboundSeenSeqs: number[]
+  autoDeliveryTimes?: number[]
 }
 
 interface CollabMessageRecord {
@@ -137,6 +139,19 @@ interface CollabMessageRecord {
   readonly receivedAt?: number | null
   status: CollabMessageStatus
   note?: string | null
+  readonly threadId?: string | null
+  readonly replyTo?: string | null
+  autoDeliveryPending?: boolean
+}
+
+interface CollabAcceptedTaskRecord {
+  readonly messageId: string
+  readonly linkId: string
+  readonly peerNodeId: string
+  readonly taskKey: string
+  readonly taskMemoryId?: number | null
+  readonly title: string
+  readonly acceptedAt: number
 }
 
 interface CollabState {
@@ -145,6 +160,17 @@ interface CollabState {
   invites: CollabInviteRecord[]
   links: CollabLinkRecord[]
   messages: CollabMessageRecord[]
+  acceptedTasks?: CollabAcceptedTaskRecord[]
+}
+
+export interface CollabAcceptedTaskView {
+  readonly messageId: string
+  readonly linkId: string
+  readonly peerNodeId: string
+  readonly taskKey: string
+  readonly taskMemoryId?: number | null
+  readonly title: string
+  readonly acceptedAt: number
 }
 
 interface SignedInvitePayload {
@@ -267,6 +293,8 @@ export interface CollabMessageView {
   readonly sentAt: number
   readonly receivedAt?: number | null
   readonly note?: string | null
+  readonly threadId?: string | null
+  readonly replyTo?: string | null
   readonly payloadPreview?: string
   readonly payload?: Record<string, unknown>
 }
@@ -281,6 +309,8 @@ export interface CollabSendResult {
   readonly mailboxPath?: string
   readonly envelopeToken?: string
   readonly deliveryError?: string
+  readonly threadId?: string | null
+  readonly replyTo?: string | null
 }
 
 export interface CollabSyncResult {
@@ -646,7 +676,7 @@ export class CollabService {
     if (this.state) return this.state
     const raw = this.options.store.getMeta(COLLAB_META_KEY)
     if (!raw) {
-      this.state = { version: COLLAB_STATE_VERSION, invites: [], links: [], messages: [] }
+      this.state = { version: COLLAB_STATE_VERSION, invites: [], links: [], messages: [], acceptedTasks: [] }
       return this.state
     }
     try {
@@ -667,8 +697,31 @@ export class CollabService {
         links: parsed.links.map((link) => ({
           ...link,
           inboundSeenSeqs: Array.isArray(link.inboundSeenSeqs) ? link.inboundSeenSeqs : [],
+          autoDeliveryTimes: Array.isArray(link.autoDeliveryTimes) ? link.autoDeliveryTimes : [],
         })),
         messages: parsed.messages,
+        acceptedTasks: Array.isArray(parsed.acceptedTasks)
+          ? parsed.acceptedTasks
+              .filter(
+                (item): item is CollabAcceptedTaskRecord =>
+                  Boolean(item) &&
+                  typeof item === "object" &&
+                  typeof (item as CollabAcceptedTaskRecord).messageId === "string" &&
+                  typeof (item as CollabAcceptedTaskRecord).linkId === "string" &&
+                  typeof (item as CollabAcceptedTaskRecord).peerNodeId === "string" &&
+                  typeof (item as CollabAcceptedTaskRecord).taskKey === "string" &&
+                  typeof (item as CollabAcceptedTaskRecord).acceptedAt === "number",
+              )
+              .map((item) => ({
+                messageId: item.messageId,
+                linkId: item.linkId,
+                peerNodeId: item.peerNodeId,
+                taskKey: item.taskKey.slice(0, 180),
+                taskMemoryId: typeof item.taskMemoryId === "number" ? item.taskMemoryId : null,
+                title: typeof item.title === "string" ? item.title.slice(0, 200) : "",
+                acceptedAt: item.acceptedAt,
+              }))
+          : [],
       }
       return this.state
     } catch {
@@ -719,6 +772,21 @@ export class CollabService {
     if (state.messages.length > this.options.maxMessages) {
       state.messages.sort((a, b) => a.sentAt - b.sentAt)
       state.messages.splice(0, state.messages.length - this.options.maxMessages)
+    }
+    // Bound total persisted message characters so large encrypted conversation histories cannot bloat state JSON writes forever.
+    const maxStoredMessageChars = Math.max(65_536, this.options.maxMessages * 4096)
+    let storedMessageChars = state.messages.reduce((total, message) => total + message.payloadText.length + message.type.length + message.peerNodeId.length + 160, 0)
+    if (storedMessageChars > maxStoredMessageChars && state.messages.length > 1) {
+      state.messages.sort((a, b) => a.sentAt - b.sentAt)
+      while (state.messages.length > 1 && storedMessageChars > maxStoredMessageChars) {
+        const removed = state.messages.shift()
+        if (!removed) break
+        storedMessageChars -= removed.payloadText.length + removed.type.length + removed.peerNodeId.length + 160
+      }
+    }
+    if ((state.acceptedTasks?.length ?? 0) > MAX_INVITE_RECORDS) {
+      state.acceptedTasks!.sort((a, b) => a.acceptedAt - b.acceptedAt)
+      state.acceptedTasks!.splice(0, state.acceptedTasks!.length - MAX_INVITE_RECORDS)
     }
   }
 
@@ -853,6 +921,8 @@ export class CollabService {
       sentAt: message.sentAt,
       receivedAt: message.receivedAt ?? null,
       note: message.note ?? null,
+      threadId: message.threadId ?? null,
+      replyTo: message.replyTo ?? null,
       payloadPreview: collabPreview(message.payloadText, includePayload ? 600 : 220),
     }
     if (!includePayload) return base
@@ -1252,6 +1322,7 @@ export class CollabService {
       outboundSeq: 0,
       inboundHighestSeq: 0,
       inboundSeenSeqs: [],
+      autoDeliveryTimes: [],
     }
     state.links.push(link)
     return link
@@ -1316,6 +1387,8 @@ export class CollabService {
       links: this.listLinks(includeRevoked),
       invites: this.listInvites(),
       messageCounts,
+      acceptedTaskCount: state.acceptedTasks?.length ?? 0,
+      acceptedTasks: this.getAcceptedTasks().slice(0, 50),
     }
   }
 
@@ -1341,6 +1414,8 @@ export class CollabService {
     type: CollabMessageType,
     payloadText: string,
     now: number,
+    threadId?: string | null,
+    replyTo?: string | null,
   ): CollabEnvelope {
     const recipientKey = parsePublicKey(link.peer.encryptionPublic, "x25519", "peer encryption key")
     const ephemeral = generateKeyPairSync("x25519")
@@ -1371,7 +1446,10 @@ export class CollabService {
         32,
       ),
     )
-    const plaintext = Buffer.from(JSON.stringify({ type, payload: JSON.parse(payloadText) as unknown }), "utf8")
+    const inner: Record<string, unknown> = { type, payload: JSON.parse(payloadText) as unknown }
+    if (threadId) inner.threadId = threadId
+    if (replyTo) inner.replyTo = replyTo
+    const plaintext = Buffer.from(JSON.stringify(inner), "utf8")
     const cipher = createCipheriv("aes-256-gcm", key, nonce)
     cipher.setAAD(envelopeAad(headerSeed))
     const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()])
@@ -1444,6 +1522,8 @@ export class CollabService {
     readonly link: CollabLinkRecord
     readonly type: CollabMessageType
     readonly payloadText: string
+    readonly threadId?: string | null
+    readonly replyTo?: string | null
   } {
     const identity = this.privateIdentity()
     if (envelope.recipient !== identity.nodeId) throw new CollabError("envelope recipient does not match local node")
@@ -1507,7 +1587,20 @@ export class CollabService {
     }
     const required = COLLAB_MESSAGE_TYPE_CAPABILITY[messageType]
     if (!link.canBeCalled.includes(required)) throw new CollabError(`link is not authorized for ${required}`)
-    return { link, type: messageType, payloadText: JSON.stringify(record.payload) }
+    const optionalId = (value: unknown, label: string): string | null => {
+      if (value === undefined || value === null || value === "") return null
+      if (typeof value !== "string" || !/^(?:msg|thr)_[A-Za-z0-9_-]{8,64}$/.test(value)) {
+        throw new CollabError(`invalid envelope ${label}`)
+      }
+      return value
+    }
+    return {
+      link,
+      type: messageType,
+      payloadText: JSON.stringify(record.payload),
+      threadId: optionalId(record.threadId, "threadId"),
+      replyTo: optionalId(record.replyTo, "replyTo"),
+    }
   }
 
   private storeInbound(envelope: CollabEnvelope): CollabMessageView {
@@ -1527,6 +1620,8 @@ export class CollabService {
       receivedAt: this.now(),
       status: "pending",
       note: null,
+      threadId: decoded.threadId ?? null,
+      replyTo: decoded.replyTo ?? null,
     }
     state.messages.push(message)
     link.inboundSeenSeqs.push(envelope.seq)
@@ -1542,6 +1637,8 @@ export class CollabService {
     readonly peerNodeId?: string
     readonly type: CollabMessageType
     readonly payload: Record<string, unknown>
+    readonly threadId?: string | null
+    readonly replyTo?: string | null
   }): CollabSendResult {
     const identity = this.privateIdentity()
     const state = this.loadState()
@@ -1564,7 +1661,32 @@ export class CollabService {
     const seq = link.outboundSeq + 1
     const messageId = randomId("msg")
     const now = this.now()
-    const envelope = this.buildEnvelope(identity, link, messageId, seq, input.type, payloadText, now)
+    const referenceId = (value: string | null | undefined, label: string): string | null => {
+      if (value === undefined || value === null || value === "") return null
+      if (typeof value !== "string" || !/^(?:msg|thr)_[A-Za-z0-9_-]{8,64}$/.test(value)) {
+        throw new CollabError(`invalid ${label}`)
+      }
+      return value
+    }
+    let replyTo = referenceId(input.replyTo, "reply_to")
+    let threadId = referenceId(input.threadId, "thread_id")
+    if (replyTo) {
+      const target = state.messages.find((message) => message.id === replyTo && message.linkId === link.id)
+      if (target) {
+        const targetThread = target.threadId ?? target.id
+        if (threadId && threadId !== targetThread) throw new CollabError("thread_id does not match reply_to message thread")
+        threadId = targetThread
+      } else if (!threadId || threadId !== replyTo) {
+        throw new CollabError("reply_to message not found locally; pass thread_id equal to reply_to only when replying to an older directive")
+      }
+    }
+    if (!threadId) threadId = messageId
+    if (replyTo && threadId !== replyTo) {
+      // Replies to existing messages inherit their thread; an explicit older-directive fallback uses reply_to as its own thread root.
+      const target = state.messages.find((message) => message.id === replyTo && message.linkId === link.id)
+      if (!target) threadId = replyTo
+    }
+    const envelope = this.buildEnvelope(identity, link, messageId, seq, input.type, payloadText, now, threadId, replyTo)
     const envelopeToken = encodeEnvelopeToken(envelope)
     if (envelopeToken.length > this.options.maxEnvelopeChars) {
       throw new CollabError("encrypted envelope exceeds configured size limit")
@@ -1582,6 +1704,8 @@ export class CollabService {
       receivedAt: null,
       status: "sent",
       note: null,
+      threadId,
+      replyTo,
     }
     state.messages.push(message)
     let transport: "mailbox" | "token" = "token"
@@ -1617,6 +1741,8 @@ export class CollabService {
       mailboxPath,
       envelopeToken,
       deliveryError,
+      threadId,
+      replyTo,
     }
   }
 
@@ -1689,16 +1815,176 @@ export class CollabService {
     return { processed, rejectedFiles, remainingFiles: Math.max(0, entries.length - batch.length) }
   }
 
-  listMessages(filter: { readonly status?: string; readonly direction?: string; readonly limit?: number } = {}): CollabMessageView[] {
+  listMessages(filter: {
+    readonly status?: string
+    readonly direction?: string
+    readonly type?: string
+    readonly linkId?: string
+    readonly threadId?: string
+    readonly limit?: number
+    readonly includePayload?: boolean
+  } = {}): CollabMessageView[] {
     const state = this.loadState()
     this.pruneState(state)
     const limit = Math.max(1, Math.min(200, Math.floor(filter.limit ?? 30)))
-    return [...state.messages]
-      .filter((message) => !filter.status || message.status === filter.status)
-      .filter((message) => !filter.direction || message.direction === filter.direction)
-      .sort((a, b) => b.sentAt - a.sentAt)
+    return state.messages
+      .map((message, insertionIndex) => ({ message, insertionIndex }))
+      .filter(({ message }) => !filter.status || message.status === filter.status)
+      .filter(({ message }) => !filter.direction || message.direction === filter.direction)
+      .filter(({ message }) => !filter.type || message.type === filter.type)
+      .filter(({ message }) => !filter.linkId || message.linkId === filter.linkId)
+      .filter(
+        ({ message }) =>
+          !filter.threadId || message.threadId === filter.threadId || message.id === filter.threadId,
+      )
+      .sort((a, b) => b.message.sentAt - a.message.sentAt || b.insertionIndex - a.insertionIndex)
       .slice(0, limit)
-      .map((message) => this.messageView(message))
+      .map(({ message }) => this.messageView(message, Boolean(filter.includePayload)))
+  }
+
+  hasAutoReceiveLinks(): boolean {
+    const state = this.loadState()
+    return state.links.some(
+      (link) =>
+        link.status === "active" &&
+        link.canBeCalled.includes("auto.receive"),
+    )
+  }
+
+  canClaimAutoDeliveries(maxPerHour = 60): boolean {
+    const state = this.loadState()
+    const now = this.now()
+    const cutoff = now - 3_600_000
+    const limit = Math.max(1, Math.min(10_000, Math.floor(maxPerHour)))
+    return state.links.some((link) => {
+      if (link.status !== "active" || !link.canBeCalled.includes("auto.receive")) return false
+      const times = (link.autoDeliveryTimes ?? []).filter((time) => typeof time === "number" && time > cutoff)
+      return times.length < limit
+    })
+  }
+
+  claimAutoDeliveries(maxMessages = 2, maxPerHour = 60): CollabMessageView[] {
+    const state = this.loadState()
+    const now = this.now()
+    let changed = false
+    const delivered: CollabMessageView[] = []
+    const candidates = state.messages
+      .filter((message) => message.direction === "inbound" && message.status === "pending")
+      .sort((a, b) => a.sentAt - b.sentAt)
+    for (const message of candidates) {
+      if (delivered.length >= Math.max(1, Math.min(20, Math.floor(maxMessages)))) break
+      const link = state.links.find((item) => item.id === message.linkId && item.status === "active")
+      if (!link) continue
+      // Human-like automatic conversation delivery requires explicit mutual authorization of auto.receive.
+      if (!link.canBeCalled.includes("auto.receive")) continue
+      const cutoff = now - 3_600_000
+      const times = (link.autoDeliveryTimes ?? []).filter((time) => typeof time === "number" && time > cutoff)
+      if (times.length >= Math.max(1, Math.min(10_000, Math.floor(maxPerHour)))) {
+        link.autoDeliveryTimes = times
+        changed = true
+        continue
+      }
+      times.push(now)
+      link.autoDeliveryTimes = times
+      message.status = "read"
+      message.note = "auto-delivered to authorized session"
+      message.autoDeliveryPending = true
+      delivered.push(this.messageView(message, true))
+      changed = true
+    }
+    if (changed) this.saveState()
+    return delivered
+  }
+
+  confirmAutoDeliveries(messageIds: readonly string[]): number {
+    if (messageIds.length === 0) return 0
+    const wanted = new Set(messageIds.slice(0, 20))
+    const state = this.loadState()
+    let confirmed = 0
+    for (const message of state.messages) {
+      if (
+        wanted.has(message.id) &&
+        message.direction === "inbound" &&
+        message.status === "read" &&
+        message.autoDeliveryPending === true
+      ) {
+        message.autoDeliveryPending = false
+        confirmed += 1
+      }
+    }
+    if (confirmed > 0) this.saveState()
+    return confirmed
+  }
+
+  restoreAutoDeliveries(messageIds: readonly string[]): number {
+    if (messageIds.length === 0) return 0
+    const wanted = new Set(messageIds.slice(0, 20))
+    const state = this.loadState()
+    let restored = 0
+    for (const message of state.messages) {
+      if (
+        wanted.has(message.id) &&
+        message.direction === "inbound" &&
+        message.status === "read" &&
+        message.note === "auto-delivered to authorized session" &&
+        message.autoDeliveryPending === true
+      ) {
+        message.status = "pending"
+        message.note = "auto-delivery failed before session injection; retry pending"
+        message.autoDeliveryPending = false
+        restored += 1
+      }
+    }
+    if (restored > 0) this.saveState()
+    return restored
+  }
+
+  registerAcceptedTask(input: {
+    readonly messageId: string
+    readonly taskKey: string
+    readonly taskMemoryId?: number | null
+    readonly title?: string | null
+  }): CollabAcceptedTaskView {
+    const state = this.loadState()
+    const message = state.messages.find((item) => item.id === input.messageId)
+    if (!message && !state.acceptedTasks?.some((item) => item.messageId === input.messageId)) {
+      throw new CollabError("accepted task directive message not found")
+    }
+    const linkId = message?.linkId ?? state.acceptedTasks!.find((item) => item.messageId === input.messageId)!.linkId
+    const peerNodeId = message?.peerNodeId ?? state.acceptedTasks!.find((item) => item.messageId === input.messageId)!.peerNodeId
+    const link = state.links.find((item) => item.id === linkId && item.status === "active")
+    if (!link || link.localRole !== "child") throw new CollabError("authorized parent link is required to register accepted task")
+    const key = typeof input.taskKey === "string" ? input.taskKey.trim().slice(0, 180) : ""
+    if (!key.startsWith("task/collab/")) throw new CollabError("accepted collaboration task key is invalid")
+    const existing = state.acceptedTasks!.find((item) => item.messageId === input.messageId)
+    if (existing) return { ...existing }
+    const record: CollabAcceptedTaskRecord = {
+      messageId: input.messageId,
+      linkId,
+      peerNodeId,
+      taskKey: key,
+      taskMemoryId: typeof input.taskMemoryId === "number" ? input.taskMemoryId : null,
+      title: collabPreview(input.title ?? "", 200),
+      acceptedAt: this.now(),
+    }
+    state.acceptedTasks!.push(record)
+    this.saveState()
+    return { ...record }
+  }
+
+  findAcceptedTask(input: { readonly taskKey?: string; readonly taskMemoryId?: number }): CollabAcceptedTaskView | null {
+    const state = this.loadState()
+    const match = state.acceptedTasks?.find(
+      (item) =>
+        (input.taskKey && item.taskKey === input.taskKey) ||
+        (typeof input.taskMemoryId === "number" && item.taskMemoryId === input.taskMemoryId),
+    )
+    return match ? { ...match } : null
+  }
+
+  getAcceptedTasks(): CollabAcceptedTaskView[] {
+    const state = this.loadState()
+    return [...(state.acceptedTasks ?? [])].sort((a, b) => b.acceptedAt - a.acceptedAt).map((item) => ({ ...item }))
   }
 
   getMessage(messageId: string, status?: string, note?: string): CollabMessageView {

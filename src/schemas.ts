@@ -381,7 +381,8 @@ export const WorkResumeInput: JsonSchema = {
 const collabCapabilityItemSchema: JsonSchema = {
   type: "string",
   enum: [...COLLAB_CAPABILITY_CATALOG],
-  description: "Authorized interaction capability.",
+  description:
+    "Authorized interaction capability: message.send (message/reply), status.read, status.share, task.assign, task.report, memory.read, memory.share; auto.receive is an explicit opt-in link capability for bounded idle authorized conversation mailbox relay (never automatic without explicit request+approval).",
 }
 
 const collabMessageTypeSchema: JsonSchema = {
@@ -415,13 +416,13 @@ export const CollabInviteCreateInput: JsonSchema = {
       type: "array",
       items: collabCapabilityItemSchema,
       maxItems: 16,
-      description: "Capabilities local node requests to invoke on peer.",
+      description: "Capabilities local node requests to invoke on peer. Include auto.receive explicitly only if peer may auto-deliver your encrypted messages into its authorized idle session.",
     },
     offered_capabilities: {
       type: "array",
       items: collabCapabilityItemSchema,
       maxItems: 16,
-      description: "Capabilities local node offers peer may invoke on local node.",
+      description: "Capabilities local node offers peer may invoke on local node. Include auto.receive explicitly only if peer may auto-deliver its encrypted messages into your authorized idle session.",
     },
     delegation_depth: {
       type: "integer",
@@ -472,13 +473,13 @@ export const CollabPairAuthorizeInput: JsonSchema = {
       type: "array",
       items: collabCapabilityItemSchema,
       maxItems: 16,
-      description: "Subset of requested capabilities local node grants to peer.",
+      description: "Subset of requested capabilities local node grants to peer; approving auto.receive explicitly authorizes bounded idle relay of peer messages into local sessions.",
     },
     approved_offered_capabilities: {
       type: "array",
       items: collabCapabilityItemSchema,
       maxItems: 16,
-      description: "Subset of offered capabilities local node accepts from peer.",
+      description: "Subset of offered capabilities local node accepts from peer; approving auto.receive explicitly accepts bounded idle relay of local messages into peer sessions.",
     },
     granted_depth: {
       type: "integer",
@@ -532,6 +533,64 @@ export const CollabMessageSendInput: JsonSchema = {
       additionalProperties: true,
       description: "JSON payload to encrypt and sign; validated against the capability required by type.",
     },
+    thread_id: {
+      type: "string",
+      maxLength: 80,
+      description: "Optional conversation thread id; defaults to this message id. Replies inherit/validate the target message thread.",
+    },
+    reply_to: {
+      type: "string",
+      maxLength: 100,
+      description: "Optional local message id being replied to; authenticated inside the encrypted envelope for human-like conversation threading.",
+    },
+  },
+}
+
+export const CollabMessageReplyInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["message_id", "payload"],
+  properties: {
+    message_id: { type: "string", minLength: 8, maxLength: 100, description: "Local stored inbound message id to reply to." },
+    payload: {
+      type: "object",
+      additionalProperties: true,
+      description: "Conversation reply payload encrypted/signed over the same authorized link and thread.",
+    },
+    type: {
+      type: "string",
+      enum: [...COLLAB_MESSAGE_TYPES],
+      description: "Reply message type; defaults to message.",
+    },
+  },
+}
+
+export const CollabMessagesListInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    link_id: { type: "string", minLength: 8, maxLength: 100 },
+    thread_id: { type: "string", minLength: 8, maxLength: 80 },
+    direction: { type: "string", enum: ["inbound", "outbound"] },
+    status: { type: "string", enum: ["pending", "read", "processed", "rejected", "sent"] },
+    type: collabMessageTypeSchema,
+    include_payload: { type: "boolean", description: "Include parsed decrypted payload for stored messages. Defaults false." },
+    limit: { type: "integer", minimum: 1, maximum: 200 },
+  },
+}
+
+export const CollabTaskReportInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    task_id: { type: "integer", minimum: 1, description: "Local accepted collaboration task memory id." },
+    task_key: { type: "string", minLength: 8, maxLength: 180, description: "Local accepted collaboration task key task/collab/<directive message id>." },
+    status: {
+      type: "string",
+      enum: ["pending", "in_progress", "completed", "blocked", "cancelled"],
+      description: "Optional explicit status; defaults to derived checklist progress.",
+    },
+    note: { type: "string", maxLength: 1000 },
   },
 }
 

@@ -38,6 +38,9 @@ const DEFAULTS = {
   collabMaxLinks: 100,
   collabInviteTtlMs: 86400000,
   collabMaxEnvelopeChars: 131072,
+  collabAutoDeliver: true,
+  collabAutoDeliverBatch: 3,
+  collabAutoDeliverPerHour: 60,
 }
 
 test("readConfig returns all defaults for empty options", () => {
