@@ -806,12 +806,12 @@ function retryWaitSync(ms: number): void {
   Atomics.wait(sqliteRetryWaitCell, 0, 0, ms)
 }
 
-function beginImmediateWithRetry(db: SqliteDatabase): void {
+function execWithBusyRetry(db: SqliteDatabase, sql: string): void {
   const acquiredAt = Date.now()
   let busyAttempt = 0
   for (;;) {
     try {
-      db.exec("BEGIN IMMEDIATE")
+      db.exec(sql)
       return
     } catch (error) {
       if (!isSqliteBusyError(error) || Date.now() - acquiredAt >= SQLITE_BUSY_RETRY_DEADLINE_MS) throw error
@@ -821,6 +821,10 @@ function beginImmediateWithRetry(db: SqliteDatabase): void {
       retryWaitSync(Math.floor(Math.random() * ceilingMs) + 1)
     }
   }
+}
+
+function beginImmediateWithRetry(db: SqliteDatabase): void {
+  execWithBusyRetry(db, "BEGIN IMMEDIATE")
 }
 
 export class MemoryStore {
@@ -846,17 +850,17 @@ export class MemoryStore {
     if (!isMemory) mkdirSync(path.dirname(this.path), { recursive: true })
     const db = new sqlite.DatabaseSync(this.path)
     try {
-      // Short native wait wakes quickly when a writer releases; explicit jittered retry below handles longer contention tails.
-      db.exec("PRAGMA busy_timeout = 50")
-      db.exec("PRAGMA foreign_keys = ON")
-      db.exec("PRAGMA temp_store = MEMORY")
-      db.exec("PRAGMA cache_size = -8192")
+      // Connection/setup PRAGMAs such as cache_size/journal_mode may need database locks while another container opens the same file.
+      execWithBusyRetry(db, "PRAGMA busy_timeout = 50")
+      execWithBusyRetry(db, "PRAGMA foreign_keys = ON")
+      execWithBusyRetry(db, "PRAGMA temp_store = MEMORY")
+      execWithBusyRetry(db, "PRAGMA cache_size = -8192")
       if (!isMemory) {
-        db.exec("PRAGMA journal_mode = WAL")
+        execWithBusyRetry(db, "PRAGMA journal_mode = WAL")
         // WAL + synchronous=NORMAL keeps commits durable against process crashes while avoiding an fsync per write,
         // which is dramatically faster on NAS/overlay filesystems where stayAlive databases often live.
-        db.exec("PRAGMA synchronous = NORMAL")
-        db.exec("PRAGMA wal_autocheckpoint = 1000")
+        execWithBusyRetry(db, "PRAGMA synchronous = NORMAL")
+        execWithBusyRetry(db, "PRAGMA wal_autocheckpoint = 1000")
       }
       // Existing up-to-date databases skip DDL and avoid taking a write lock on every process/session open.
       if (!schemaReady(db)) {
