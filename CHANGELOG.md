@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.0.4 — 2027-01-01
+
+Ultra-scale complex development simulation + anthropomorphic survival lifecycle validation release.
+
+### Simulation harness evolution
+- Large system simulator now supports configurable `SERVICES_PER_DOMAIN`, `MAX_MESSAGES`, `AGENT_MEMORY`, `AGENT_CPUS`, lifecycle memory/cpu limits.
+- Root architecture work packages now span sixteen engineering phases/services and carry phase/services_involved/acceptance_gate metadata, simulating complex distributed-system development assignments across domains.
+- Added `large_system_lifecycle.mjs` and `LIFECYCLE_CYCLES` orchestration: every agent container exits and a fresh container wakes against its durable SQLite state; it recalls memories/journal/task/goal persistence, writes wake diary memory + reflection + sleep/handoff journal, advances heartbeat/cycle counters, enters reflect/active lifecycle state, and verifies exact before/after deltas + SQLite integrity.
+- Added `hyper_system_r1` / `hyper_system_r2` ultra-scale baselines (97 and169 initial containers;291 and507 restart/wake container executions; zero violations across all lifecycle wakes).
+- SQLite aggregate checks across all ultraruns: integrity_check ok on every DB, zero duplicate keys, bounded collab stateChars, stable persisted task/item rows across restart cycles.
+
+### Validation
+- Local typecheck and107 tests remain green.
+- `hyper_system_r1`:16 domains×5 workers×12 directives×30 items,twelve services/domain,3 lifecycle cycles;5,760 deliverables;zero failures/violations.
+- `hyper_system_r2`:24 domains×6 workers×8 directives×20 items,sixteen services/domain,3 lifecycle cycles;3,840 deliverables;zero failures/violations.
+
 ## v0.0.3 — 2027-01-01
 
 Performance and cluster-validation patch.

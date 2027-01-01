@@ -226,9 +226,29 @@ async function runRoot() {
     const linksByDomain = new Map(topology.root.linksToDomains.map((entry) => [entry.domainIndex, entry.linkId]))
     for (const domain of domainRecords) {
       const linkId = linksByDomain.get(domain.index)
+      const phases = [
+        "architecture-design",
+        "interface-contracts",
+        "core-implementation",
+        "state-durability",
+        "security-threat-model",
+        "fault-isolation",
+        "horizontal-scaling",
+        "observability",
+        "performance-benchmark",
+        "migration-plan",
+        "disaster-recovery",
+        "release-readiness",
+        "acceptance-testing",
+        "capacity-model",
+        "operability-runbook",
+        "cost-governance",
+      ]
+      const servicesPerDomain = Number(rt.servicesPerDomain ?? 8)
       for (let wp = 0; wp < rt.directivesPerDomain; wp++) {
+        const phase = phases[(wp + domain.index) % phases.length]
         const items = Array.from({ length: rt.itemsPerDirective }, (_, itemIndex) => ({
-          text: `${domain.name}/WP${String(wp).padStart(2, "0")}/item${String(itemIndex).padStart(2, "0")}: implement ${["service contract", "state reconciliation", "fault isolation", "security policy", "telemetry pipeline", "capacity test", "migration plan", "runbook verification"][itemIndex % 8]} and record evidence`,
+          text: `${domain.name}/WP${String(wp).padStart(2, "0")}/item${String(itemIndex).padStart(2, "0")}: ${phase} for ${domain.name}-svc-${String(itemIndex % servicesPerDomain).padStart(2, "0")} / ${["contract", "reconciler", "security-policy", "telemetry", "capacity-test", "migration-runbook", "failure-injection", "evidence-bundle"][itemIndex % 8]}; deliver verified artifact, metrics, rollback plan and signed evidence`,
           status: "pending",
         }))
         const sent = rootNode.service.sendMessage({
@@ -239,7 +259,10 @@ async function runRoot() {
             goal: `aurora/${domain.name}/wp${wp}`,
             items,
             difficulty: 1 + ((wp + domain.index) % 5),
+            phase,
+            services_involved: Array.from({ length: Math.min(servicesPerDomain, Math.min(6, rt.itemsPerDirective)) }, (_, idx) => `${domain.name}-svc-${String(idx % servicesPerDomain).padStart(2, "0")}`),
             architecture_ref: `aurora/${domain.name}/requirement/${wp % requirementsPerDomain}`,
+            acceptance_gate: ["contract-review", "unit-and-integration-green", "security-check", "performance-budget", "rollback-rehearsed", "evidence-recorded"][wp % 6],
           },
         })
         stats.directivesSent += 1

@@ -101,6 +101,33 @@ echo '<SUDO_PASS>' | sudo -S env DOMAINS=8 WORKERS=3 DIRECTIVES=10 ITEMS=20 \
   - 合计 **68个容器并发**，142 directives，2370 items；three cluster exits全部0；总耗时约178s；0 failures /0 violations / all integrity ok。
 - 集群矩阵脚本：`scripts/run_cluster_matrix.sh`。
 
+### v0.0.4 超大规模复杂系统开发 + 拟人化存活生命周期验证（2027-01-01）
+
+仿真器增强：
+- `SERVICES_PER_DOMAIN` 可配置服务数量；root下发工作包含 architecture-design / interface-contracts / state-durability / security-threat-model / fault-isolation / horizontal-scaling / observability / performance-benchmark / migration-plan / disaster-recovery / release-readiness / acceptance-testing / capacity-model / operability-runbook / cost-governance 等复杂阶段，携带 services_involved 与 acceptance_gate。
+- `MAX_MESSAGES`、`AGENT_MEMORY`、`AGENT_CPUS`、`LIFECYCLE_MEMORY`、`LIFECYCLE_CPUS` 可调。
+- `LIFECYCLE_CYCLES` 启用拟人化容器重启存活周期：每个节点容器销毁后重新启动，召回SQLite持久化 memories/journal/tasks/goals，写入 wake diary(key_memory)+reflection+handoff journal，heartbeat_count+1、cycle_count+1、phase=reflect/status=active，再休眠交接，多次循环验证上下文连续性。
+- `scripts/large_system_lifecycle.mjs` 为每个节点做 before/after SQLite integrity、heartbeat/journal/memory delta、task/item不变性、wake diary存在性、duplicate keys校验。
+
+结果：
+| run | topology | initial containers | lifecycle cycles / containers | encrypted directives | checklist deliverables | duration | failures/violations |
+|---|---|---:|---:|---:|---:|---:|---|
+| hyper_system_r1 | 16 domains×5 workers×12 directives×30 items；12 services/domain；3 lifecycle cycles |97 |3 /291 |192 |5760 |825.9s(13m46s)；initial301.4s |0 /0 |
+| hyper_system_r2 |24 domains×6 workers×8 directives×20 items；16 services/domain；3 lifecycle cycles |169 |3 /507 |192 |3840 |1435.0s(23m55s)；initial412.0s |0 /0 |
+
+hyper_system_r1：
+- 总容器执行388（97 initial +291 lifecycle cycle containers）；初始784 encrypted mailbox files；encrypted collab links192 active；
+- root stateChars1,381,986；manager states ~216KB；worker states22–32KB bounded；
+- aggregate SQLite integrity97/97 ok；memory records2309（含291 wake diaries；初始2018）；journal7672（含582 lifecycle entries；初始7090）；task lists384；task_items11520；duplicateKeyGroups0；DB total40.4MB；
+- lifecycle291次 wake全部violations=0；heartbeat delta=+1、memory delta=+1、journal delta=+2全部精确一致；累计recalled1359 memories、1455 recent journal entries；97 nodes consecutive3周期后phase reflect/status active；manager/worker persisted tasks/items unchanged across wake cycles。
+
+hyper_system_r2：
+- 总容器执行676（169 initial +507 lifecycle）；初始792 encrypted mailbox files；root stateChars1,004,962 bounded；
+- SQLite integrity169/169 ok；memory records3437（含507 wake diaries；初始2930）；journal6200（含1014 lifecycle entries；初始5186）；task lists384；task_items7680；duplicateKeyGroups0；DB total50.5MB；
+- lifecycle507次wake全部violations=0；heartbeat delta=+1、memory delta=+1、journal delta=+2全部精确一致；累计recalled2367 memories、2535 journal；169 nodes连续3次容器重启后phase reflect/status active；所有持久任务清单/检查项保持不变。
+
+拟人化存活证据：每个节点跨独立容器销毁/重建保留身份、记忆索引、journal、任务清单、目标完成状态与worker_state；重启后先召回再写wake diary与sleep handoff；验证无数据丢失、无重复key、无heartbeat漂移。
+
 ## 已验证基线（remote_full_r3 / runtime_r2）
 
 - `remote_full_r3`: unit container pass 106 tests；24 store 容器任务（8 agents ×3 waves×45 rounds）11,376 actions，0 errors，505 records，0 duplicate key，SQLite integrity ok；collab 2 waves共560条加密消息 exactly-once delivered，每wave24恶意spam全部 quarantine；failures=0。

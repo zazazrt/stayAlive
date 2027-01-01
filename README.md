@@ -42,14 +42,14 @@ Or remove the local `./` entry and install from Git:
 opencode plugin add 'git+https://github.com/zazazrt/stayAlive.git'
 ```
 
-### Offline install (v0.0.3 release)
+### Offline install (v0.0.4 release)
 
 Download the offline archive from the GitHub Release assets, extract and run the installer — no network/npm install is required at runtime:
 
 ```sh
-tar -xzf stayAlive-v0.0.3-offline.tar.gz
-cd stayAlive-v0.0.3-offline
-./install-offline.sh "$HOME/.local/share/opencode/stayAlive-v0.0.3"
+tar -xzf stayAlive-v0.0.4-offline.tar.gz
+cd stayAlive-v0.0.4-offline
+./install-offline.sh "$HOME/.local/share/opencode/stayAlive-v0.0.4"
 ```
 
 Then point `plugins` at the absolute installed directory in `opencode.jsonc`:
@@ -59,7 +59,7 @@ Then point `plugins` at the absolute installed directory in `opencode.jsonc`:
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "/ABS/PATH/.local/share/opencode/stayAlive-v0.0.3",
+      "package": "/ABS/PATH/.local/share/opencode/stayAlive-v0.0.4",
       "options": {}
     }
   ]
@@ -322,7 +322,9 @@ Four parameterized Aurora autonomous hierarchy regressions completed with zero f
 | `large_system_r3` | 12×3×9×25 | 49 | 108 | 2,700 | 1,082 | 216 / 5,400 | 444 | 149.3s |
 | `large_system_r4` | 6×2×8×50 | 19 | 48 | 2,400 | 446 | 96 / 4,800 | 198 | 61.0s |
 
-Additional high-intensity/cluster regressions also pass with zero failures/violations: `intensity_r5` 61 containers/2,880 items; `intensity_r6` 31 containers/6,000 items; optimized incremental task-item run `intensity_r6_optimized1` 31 containers/6,000 items zero violations; enlarged mixed suite `intensity_full_round3` store13,284 actions +1,100 encrypted messages +3 real OpenCode cycles; concurrent mixed `intensity_concurrent_round4`; cluster matrix `cluster_matrix_r1` three independent encrypted clusters simultaneously totaling68 containers/142 directives/2,370 items. See [`scripts/docker-test/README.md`](scripts/docker-test/README.md).
+Additional high-intensity/cluster regressions also pass with zero failures/violations: `intensity_r5` 61 containers/2,880 items; `intensity_r6` 31 containers/6,000 items; optimized incremental task-item run `intensity_r6_optimized1` 31 containers/6,000 items zero violations; enlarged mixed suite `intensity_full_round3` store13,284 actions +1,100 encrypted messages +3 real OpenCode cycles; concurrent mixed `intensity_concurrent_round4`; cluster matrix `cluster_matrix_r1` three independent encrypted clusters simultaneously totaling68 containers/142 directives/2,370 items.
+
+Ultra-scale complex development + anthropomorphic restart survival lifecycle regressions (`scripts/docker-test/run_large_system_simulation.sh`, `large_system_lifecycle.mjs`): `hyper_system_r1` 16 domains×5 workers×12 directives×30 items with12 services/domain and3 sleep/wake cycles —97 initial containers +291 lifecycle container executions,192 encrypted directives,5,760 deliverables, zero failures/violations; `hyper_system_r2`24 domains×6 workers×8 directives×20 items with16 services/domain and3 lifecycles —169 initial containers +507 lifecycle executions,192 directives,3,840 deliverables, zero failures/violations. Each container is destroyed/recreated across wake cycles while recalling persisted memories/journal/tasks/goals, writing wake diary+reflection+handoff entries, and verifying exact heartbeat/memory/journal deltas and SQLite integrity on every node. See [`scripts/docker-test/README.md`](scripts/docker-test/README.md).
 
 Source layout:
 

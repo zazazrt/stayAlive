@@ -17,6 +17,7 @@ const domains = Number(args.domains ?? 6)
 const workersPerDomain = Number(args.workersPerDomain ?? 3)
 const directivesPerDomain = Number(args.directivesPerDomain ?? 8)
 const itemsPerDirective = Number(args.itemsPerDirective ?? 15)
+const servicesPerDomain = Number(args.servicesPerDomain ?? 8)
 const maxDepth = Number(args.maxDepth ?? 4)
 const maxMessages = Number(args.maxMessages ?? 320)
 const maxEnvelopeChars = Number(args.maxEnvelopeChars ?? 65536)
@@ -154,6 +155,7 @@ try {
       workersPerDomain,
       directivesPerDomain,
       itemsPerDirective,
+      servicesPerDomain,
       maxDepth,
       maxMessages,
       maxEnvelopeChars,
@@ -166,7 +168,7 @@ try {
     scale: topology.runtime,
     domains: domainRecords.map((domain) => ({
       name: domain.name,
-      services: Array.from({ length: 8 }, (_, serviceIndex) => ({
+      services: Array.from({ length: servicesPerDomain }, (_, serviceIndex) => ({
         name: `${domain.name}-svc-${serviceIndex}`,
         responsibilities: [
           `control-plane-api-${serviceIndex}`,
@@ -181,8 +183,8 @@ try {
     })),
     requirements: {
       functionalPerDomain: Number(args.rootRequirementsPerDomain ?? directivesPerDomain + 4),
-      nonFunctionalGlobal: ["multi-region active-active", "zero-trust encryption", "tenant isolation", "crash-safe durable state", "observable audit trail"],
-      deliverables: ["architecture decision records", "service contracts", "runbooks", "migration plan", "capacity model", "test evidence"],
+      nonFunctionalGlobal: ["multi-region active-active", "zero-trust encryption", "tenant isolation", "crash-safe durable state", "observable audit trail", "deterministic recovery", "bounded blast radius"],
+      deliverables: ["architecture decision records", "service contracts", "threat model", "implementation", "integration suite", "load test evidence", "chaos report", "runbooks", "migration plan", "capacity model", "release evidence", "operational handoff"],
     },
   }
   fs.writeFileSync(args.specFile ?? path.join(simRoot, "system_spec.json"), JSON.stringify(spec, null, 2))
