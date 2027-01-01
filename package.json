@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "stayAlive",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "description": "Long-term SQLite memory, autonomous worker loops and authorized encrypted collaboration for OpenCode agents",
   "type": "module",
   "license": "MIT",

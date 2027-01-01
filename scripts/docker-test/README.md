@@ -139,6 +139,27 @@ hyper_system_r2：
 - `security_large_r1`：8 domains×3 workers×8 directives×15 items，33 initial containers +66 lifecycle containers（2 cycles）；64加密指令/960交付项/264加密mailbox文件；failures=0 verifyExitCode=0 violations=[]；66 lifecycle wakes全部heartbeat/memory/journal delta精确(+1,+1,+2)且encrypted identity跨新容器解锁正常；root stateChars337785 bounded；173.6s。
 - **最终代码复核**：`security_unit_final`隔离容器 typecheck+118 tests（117 pass/1 skip=NAS ACL无法模拟EACCES）；`security_full_r5` failures=0 resultFiles89；`security_large_r3`16 initial containers+32 lifecycle containers（2 cycles），30 directives/300 items/125 mailbox files；failures=0 verifyExitCode=0 violations=[]；32 wakes全部violations=[]及delta精确；root DB与`.stayalive-key`实测均mode `600`。
 
+### v0.0.6 深度存储/运行时优化验证（2027-01-01）
+
+优化：
+- Collaboration at-rest加密字段改为增量密文复用：仅新增/变化的identity/message字段加密；未变化历史消息复用原AES-GCM密文；semantic-context缓存随live state剪枝；HKDF派生field-key缓存上限1024。
+- >=256字节且压缩有效的字段使用DEFLATE后AES-GCM存为`enc:v2`（解密maxOutputLength4MB）；小字段保持`enc:v1`；兼容旧格式。
+- 本地benchmark `scripts/docker-test/collab_crypto_perf.mjs`（120 messages ×800-byte payloads）：
+
+| metric | before | after | improvement |
+|---|---:|---:|---|
+| send |1428.5ms|693.5ms|2.06x faster|
+| encrypted mailbox sync |1396.4ms|566.4ms|2.47x faster|
+| explicit read after sync |10.9ms|1.7ms|6.41x faster|
+| total |2835.8ms|1261.6ms|2.25x faster|
+| sender state JSON |173500 chars|55900 chars|-67.8%|
+| receiver state JSON |175217 chars|57617 chars|-67.1%|
+| sender/receiver SQLite files |483328/491520 bytes|303104/303104 bytes|-37.3%/-38.3%|
+
+远程回归：
+- `opt_full_r1`：最终隔离容器unit119 tests（118 pass/1 skip）+SQLite8 agents×2 waves×25 rounds+collab waves240/320 encrypted messages+runtime2 cycles；failures=0 resultFiles89。
+- `opt_large_r1`：5 domains×2 workers×6 directives×10 items；16 initial containers+32 lifecycle executions（2 cycles）；failures=0/violations=[]；32 wakes全部delta精确；root `.db`/`.stayalive-key` mode600；root collab stateChars **41441**，相比同配置旧版`security_large_r3`的120970字符下降65.7%。
+
 ## 已验证基线（remote_full_r3 / runtime_r2）
 
 - `remote_full_r3`: unit container pass 106 tests；24 store 容器任务（8 agents ×3 waves×45 rounds）11,376 actions，0 errors，505 records，0 duplicate key，SQLite integrity ok；collab 2 waves共560条加密消息 exactly-once delivered，每wave24恶意spam全部 quarantine；failures=0。

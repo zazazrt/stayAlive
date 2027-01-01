@@ -16,8 +16,12 @@ import {
   type Stats,
 } from "node:fs"
 import path from "node:path"
+import { deflateRawSync, inflateRawSync } from "node:zlib"
 
-const ENCRYPTED_FIELD_PREFIX = "enc:v1:"
+const ENCRYPTED_FIELD_PREFIX_V1 = "enc:v1:"
+const ENCRYPTED_FIELD_PREFIX_V2 = "enc:v2:"
+const COMPRESSION_THRESHOLD_BYTES = 256
+const MAX_DECOMPRESSED_FIELD_BYTES = 4 * 1024 * 1024
 const SECRET_KEY_BYTES = 32
 const SECRET_FILE_SUFFIX = ".stayalive-key"
 const AT_REST_SALT = Buffer.from("stayAlive-at-rest-salt-v1", "utf8")
@@ -327,6 +331,7 @@ export function removeUnsafeMailboxEntry(filePath: string): void {
 export class AtRestSecrets {
   private readonly dbPath: string
   private readonly memoryScope: object
+  private readonly derivedFieldKeys = new Map<string, Buffer>()
   private key: Buffer | undefined
 
   constructor(dbPath: string, memoryScope: object) {
@@ -424,9 +429,17 @@ export class AtRestSecrets {
     if (!context || context.length === 0 || context.length > 512) {
       throw new StorageSecurityError("encryption field context must be a non-empty bounded string")
     }
+    const cached = this.derivedFieldKeys.get(context)
+    if (cached) return cached
     const master = this.loadOrCreateMasterKey(requiredExisting)
     const info = Buffer.concat([AT_REST_INFO, Buffer.from([0]), Buffer.from(context, "utf8")])
-    return Buffer.from(hkdfSync("sha256", master, AT_REST_SALT, info, SECRET_KEY_BYTES))
+    const derived = Buffer.from(hkdfSync("sha256", master, AT_REST_SALT, info, SECRET_KEY_BYTES))
+    if (this.derivedFieldKeys.size >= 1024) {
+      const oldest = this.derivedFieldKeys.keys().next().value
+      if (oldest !== undefined) this.derivedFieldKeys.delete(oldest)
+    }
+    this.derivedFieldKeys.set(context, derived)
+    return derived
   }
 
   private fieldAad(context: string): Buffer {
@@ -434,25 +447,43 @@ export class AtRestSecrets {
   }
 
   isEncrypted(stored: string): boolean {
-    return typeof stored === "string" && stored.startsWith(ENCRYPTED_FIELD_PREFIX)
+    return (
+      typeof stored === "string" &&
+      (stored.startsWith(ENCRYPTED_FIELD_PREFIX_V1) || stored.startsWith(ENCRYPTED_FIELD_PREFIX_V2))
+    )
   }
 
   encryptString(plaintext: string, context: string): string {
     const key = this.fieldKey(context, false)
+    const raw = Buffer.from(plaintext, "utf8")
+    if (raw.length > MAX_DECOMPRESSED_FIELD_BYTES) {
+      throw new StorageSecurityError(`${context} exceeds maximum encrypted field size`)
+    }
+    let payload: Buffer = raw
+    let version: "v1" | "v2" = "v1"
+    if (raw.length >= COMPRESSION_THRESHOLD_BYTES) {
+      const compressed = deflateRawSync(raw)
+      if (compressed.length + 16 < raw.length) {
+        payload = compressed
+        version = "v2"
+      }
+    }
     const iv = randomBytes(12)
     const cipher = createCipheriv("aes-256-gcm", key, iv)
     cipher.setAAD(this.fieldAad(context))
-    const ciphertext = Buffer.concat([cipher.update(Buffer.from(plaintext, "utf8")), cipher.final()])
+    const ciphertext = Buffer.concat([cipher.update(payload), cipher.final()])
     const tag = cipher.getAuthTag()
-    return `${ENCRYPTED_FIELD_PREFIX}${iv.toString("base64url")}:${tag.toString("base64url")}:${ciphertext.toString("base64url")}`
+    const prefix = version === "v2" ? ENCRYPTED_FIELD_PREFIX_V2 : ENCRYPTED_FIELD_PREFIX_V1
+    return `${prefix}${iv.toString("base64url")}:${tag.toString("base64url")}:${ciphertext.toString("base64url")}`
   }
 
   decryptString(stored: string, context: string): string {
     if (!this.isEncrypted(stored)) return stored
     const parts = stored.split(":")
-    if (parts.length !== 5 || parts[0] !== "enc" || parts[1] !== "v1") {
+    if (parts.length !== 5 || parts[0] !== "enc" || (parts[1] !== "v1" && parts[1] !== "v2")) {
       throw new StorageSecurityError(`invalid encrypted field format for ${context}`)
     }
+    const version = parts[1]
     let iv: Buffer
     let tag: Buffer
     let ciphertext: Buffer
@@ -472,13 +503,20 @@ export class AtRestSecrets {
         `${context} cannot be decrypted because its secret key is unavailable or invalid: ${error instanceof Error ? error.message : String(error)}`,
       )
     }
+    let plaintextBytes: Buffer
     try {
       const decipher = createDecipheriv("aes-256-gcm", key, iv)
       decipher.setAAD(this.fieldAad(context))
       decipher.setAuthTag(tag)
-      return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8")
+      plaintextBytes = Buffer.concat([decipher.update(ciphertext), decipher.final()])
     } catch {
       throw new StorageSecurityError(`${context} authentication/decryption failed`)
+    }
+    if (version === "v1") return plaintextBytes.toString("utf8")
+    try {
+      return inflateRawSync(plaintextBytes, { maxOutputLength: MAX_DECOMPRESSED_FIELD_BYTES }).toString("utf8")
+    } catch {
+      throw new StorageSecurityError(`${context} authenticated compression payload could not be decompressed`)
     }
   }
 }

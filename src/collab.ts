@@ -726,6 +726,7 @@ function identityPublicForToken(identity: CollabIdentityRecord): CollabNodePubli
 export class CollabService {
   private state: CollabState | undefined
   private stateRaw: string | undefined
+  private readonly encryptedFieldCache = new Map<string, { readonly plaintext: string; readonly ciphertext: string }>()
   private readonly options: CollabServiceOptions
   private readonly now: () => number
   private readonly secrets: AtRestSecrets
@@ -740,6 +741,33 @@ export class CollabService {
   private invalidateStateCache(): void {
     this.state = undefined
     this.stateRaw = undefined
+    this.encryptedFieldCache.clear()
+  }
+
+  private cacheEncryptedField(context: string, plaintext: string, ciphertext: string): void {
+    this.encryptedFieldCache.set(context, { plaintext, ciphertext })
+  }
+
+  private encryptFieldCached(context: string, plaintext: string): string {
+    const cached = this.encryptedFieldCache.get(context)
+    if (cached && cached.plaintext === plaintext) return cached.ciphertext
+    const ciphertext = this.secrets.encryptString(plaintext, context)
+    this.cacheEncryptedField(context, plaintext, ciphertext)
+    return ciphertext
+  }
+
+  private pruneEncryptedFieldCache(state: CollabState): void {
+    const activeContexts = new Set<string>()
+    if (state.identity) {
+      activeContexts.add(COLLAB_IDENTITY_SIGNING_CONTEXT)
+      activeContexts.add(COLLAB_IDENTITY_ENCRYPTION_CONTEXT)
+    }
+    for (const message of state.messages) {
+      activeContexts.add(collabMessagePayloadContext(message.id, message.linkId))
+    }
+    for (const context of this.encryptedFieldCache.keys()) {
+      if (!activeContexts.has(context)) this.encryptedFieldCache.delete(context)
+    }
   }
 
   private runExclusive<T>(fn: () => T): T {
@@ -772,6 +800,7 @@ export class CollabService {
     if (!raw) {
       this.state = { version: COLLAB_STATE_VERSION, invites: [], links: [], messages: [], acceptedTasks: [] }
       this.stateRaw = undefined
+      this.encryptedFieldCache.clear()
       return this.state
     }
     try {
@@ -796,10 +825,25 @@ export class CollabService {
         ) {
           throw new Error("bad identity shape")
         }
+        const signingPrivate = this.secrets.decryptString(rawIdentity.signingPrivate, COLLAB_IDENTITY_SIGNING_CONTEXT)
+        const encryptionPrivate = this.secrets.decryptString(
+          rawIdentity.encryptionPrivate,
+          COLLAB_IDENTITY_ENCRYPTION_CONTEXT,
+        )
+        if (this.secrets.isEncrypted(rawIdentity.signingPrivate)) {
+          this.cacheEncryptedField(COLLAB_IDENTITY_SIGNING_CONTEXT, signingPrivate, rawIdentity.signingPrivate)
+        }
+        if (this.secrets.isEncrypted(rawIdentity.encryptionPrivate)) {
+          this.cacheEncryptedField(
+            COLLAB_IDENTITY_ENCRYPTION_CONTEXT,
+            encryptionPrivate,
+            rawIdentity.encryptionPrivate,
+          )
+        }
         identity = {
           ...(rawIdentity as CollabIdentityRecord),
-          signingPrivate: this.secrets.decryptString(rawIdentity.signingPrivate, COLLAB_IDENTITY_SIGNING_CONTEXT),
-          encryptionPrivate: this.secrets.decryptString(rawIdentity.encryptionPrivate, COLLAB_IDENTITY_ENCRYPTION_CONTEXT),
+          signingPrivate,
+          encryptionPrivate,
         }
       }
       const messages = parsed.messages.map((rawMessage) => {
@@ -812,12 +856,14 @@ export class CollabService {
         ) {
           throw new Error("bad message shape")
         }
+        const payloadContext = collabMessagePayloadContext(rawMessage.id, rawMessage.linkId)
+        const payloadText = this.secrets.decryptString(rawMessage.payloadText, payloadContext)
+        if (this.secrets.isEncrypted(rawMessage.payloadText)) {
+          this.cacheEncryptedField(payloadContext, payloadText, rawMessage.payloadText)
+        }
         return {
           ...rawMessage,
-          payloadText: this.secrets.decryptString(
-            rawMessage.payloadText,
-            collabMessagePayloadContext(rawMessage.id, rawMessage.linkId),
-          ),
+          payloadText,
         }
       })
       this.state = {
@@ -854,8 +900,10 @@ export class CollabService {
           : [],
       }
       this.stateRaw = raw
+      this.pruneEncryptedFieldCache(this.state)
       return this.state
     } catch (error) {
+      this.invalidateStateCache()
       if (error instanceof StorageSecurityError) {
         throw new CollabError(`collaboration state secrets could not be unlocked: ${error.message}`)
       }
@@ -864,18 +912,25 @@ export class CollabService {
   }
 
   private encodeStateForStorage(state: CollabState): string {
+    this.pruneEncryptedFieldCache(state)
     const identity = state.identity
       ? {
           ...state.identity,
-          signingPrivate: this.secrets.encryptString(state.identity.signingPrivate, COLLAB_IDENTITY_SIGNING_CONTEXT),
-          encryptionPrivate: this.secrets.encryptString(state.identity.encryptionPrivate, COLLAB_IDENTITY_ENCRYPTION_CONTEXT),
+          signingPrivate: this.encryptFieldCached(
+            COLLAB_IDENTITY_SIGNING_CONTEXT,
+            state.identity.signingPrivate,
+          ),
+          encryptionPrivate: this.encryptFieldCached(
+            COLLAB_IDENTITY_ENCRYPTION_CONTEXT,
+            state.identity.encryptionPrivate,
+          ),
         }
       : undefined
     const messages = state.messages.map((message) => ({
       ...message,
-      payloadText: this.secrets.encryptString(
-        message.payloadText,
+      payloadText: this.encryptFieldCached(
         collabMessagePayloadContext(message.id, message.linkId),
+        message.payloadText,
       ),
     }))
     return JSON.stringify({ ...state, identity, messages })

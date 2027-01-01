@@ -461,3 +461,73 @@ test(
     }
   },
 )
+
+
+test("large encrypted collaboration fields compress at rest and unchanged ciphertext is reused incrementally", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "stayalive-security-compress-cache-"))
+  const dbA = path.join(dir, "compress-a.db")
+  const dbB = path.join(dir, "compress-b.db")
+  const mailboxDir = path.join(dir, "mailbox")
+  let A: ReturnType<typeof fileNode> | undefined
+  let B: ReturnType<typeof fileNode> | undefined
+  let reopened: ReturnType<typeof fileNode> | undefined
+  try {
+    A = fileNode(dbA, "compress-a", mailboxDir)
+    B = fileNode(dbB, "compress-b", mailboxDir)
+    const invite = A.service.createInvite({ mode: "collab", requestedCapabilities: ["message.send"], offeredCapabilities: ["message.send"] })
+    const pending = B.service.acceptInvite(invite.token)
+    const auth = B.service.authorizeInvite(pending.inviteId, { approve: true })
+    const link = A.service.completeInvite(auth.responseToken)
+    const bigPayload = "COMPRESSION_EVIDENCE_BLOCK_0123456789".repeat(180)
+    assert.ok(bigPayload.length > 6000)
+    const sentBig = A.service.sendMessage({ linkId: link.linkId, type: "message", payload: { text: bigPayload } })
+    assert.equal(B.service.syncInbox().processed.length, 1)
+    assert.deepEqual(B.service.getMessage(sentBig.messageId).payload, { text: bigPayload })
+
+    const rawAfterRead = B.store.getMeta("collab.state.v1") ?? ""
+    assert.ok(rawAfterRead.includes("enc:v2:"), "large repetitive payload should use authenticated compressed v2 field")
+    assert.ok(!rawAfterRead.includes("COMPRESSION_EVIDENCE_BLOCK"), "payload plaintext must stay encrypted")
+    assert.ok(rawAfterRead.length < bigPayload.length, "compressed encrypted state should be smaller than raw repetitive payload")
+    const parsedBefore = JSON.parse(rawAfterRead) as Record<string, any>
+    const storedBigBefore = String(
+      parsedBefore.messages.find((message: Record<string, unknown>) => message.id === sentBig.messageId)?.payloadText ?? "",
+    )
+    const identityBefore = String(parsedBefore.identity.signingPrivate)
+    assert.equal(storedBigBefore.startsWith("enc:v2:"), true)
+
+    const sentSmall = A.service.sendMessage({ linkId: link.linkId, type: "message", payload: { text: "second save unchanged big payload" } })
+    assert.equal(B.service.syncInbox().processed.length, 1)
+    const rawAfterSecondSave = B.store.getMeta("collab.state.v1") ?? ""
+    const parsedAfter = JSON.parse(rawAfterSecondSave) as Record<string, any>
+    assert.equal(
+      parsedAfter.messages.find((message: Record<string, unknown>) => message.id === sentBig.messageId)?.payloadText,
+      storedBigBefore,
+      "unchanged message ciphertext must be reused instead of re-encrypted with a fresh IV on every state save",
+    )
+    assert.equal(
+      parsedAfter.identity.signingPrivate,
+      identityBefore,
+      "unchanged identity private-key ciphertext must also be reused across saves",
+    )
+    assert.ok(rawAfterSecondSave.includes("enc:v2:"))
+    assert.ok(
+      parsedAfter.messages.some((message: Record<string, unknown>) => message.id === sentSmall.messageId),
+      "new message must still be persisted alongside reused ciphertext",
+    )
+
+    B.store.close()
+    B = undefined
+    reopened = fileNode(dbB, "compress-b-reopen", mailboxDir)
+    assert.deepEqual(reopened.service.getMessage(sentBig.messageId).payload, { text: bigPayload })
+    assert.ok(reopened.service.listMessages({ limit: 10 }).some((message) => message.messageId === sentSmall.messageId))
+    reopened.store.close()
+    reopened = undefined
+  } finally {
+    reopened?.store.close()
+    try {
+      A?.store.close()
+      B?.store.close()
+    } catch {}
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

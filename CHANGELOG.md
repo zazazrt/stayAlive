@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.0.6 — 2027-01-01
+
+Deep encrypted-state storage/runtime optimization release.
+
+### Optimization
+- Eliminated O(messages²) repeated at-rest encryption during collaboration state writes: unchanged identity-private-key and message-payload ciphertext is reused via a live-state-bounded incremental cache keyed by semantic field context; changed plaintext still gets fresh random AES-GCM IV.
+- Added authenticated compression `enc:v2` for large encrypted fields (>=256 bytes when compression saves space) using raw DEFLATE before AES-GCM with bounded decompression maxOutputLength4MB; small/legacy `enc:v1` fields remain supported.
+- Added bounded1024-entry HKDF derived-field-key cache preserving per-context key/AAD binding.
+- 120 messages×800-byte local benchmark: send2.06x faster,sync2.47x faster,read6.41x faster,total2.25x faster; state JSON67% smaller; SQLite files37–38% smaller.
+- Added regression coverage for compressed encrypted fields, no plaintext leakage, stable ciphertext reuse across subsequent saves/reopen and state-size reduction.
+
+### Validation
+- Local typecheck +119 tests pass.
+- Remote `opt_full_r1` full isolated unit/multi-container SQLite/collab/runtime suite failures=0.
+- Remote `opt_large_r1` encrypted lifecycle restart simulation failures=0/violations=0.
+
 ## v0.0.5 — 2027-01-01
 
 Deep structural optimization and security hardening release.
