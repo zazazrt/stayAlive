@@ -42,14 +42,14 @@ Or remove the local `./` entry and install from Git:
 opencode plugin add 'git+https://github.com/zazazrt/stayAlive.git'
 ```
 
-### Offline install (v0.0.4 release)
+### Offline install (v0.0.5 release)
 
 Download the offline archive from the GitHub Release assets, extract and run the installer — no network/npm install is required at runtime:
 
 ```sh
-tar -xzf stayAlive-v0.0.4-offline.tar.gz
-cd stayAlive-v0.0.4-offline
-./install-offline.sh "$HOME/.local/share/opencode/stayAlive-v0.0.4"
+tar -xzf stayAlive-v0.0.5-offline.tar.gz
+cd stayAlive-v0.0.5-offline
+./install-offline.sh "$HOME/.local/share/opencode/stayAlive-v0.0.5"
 ```
 
 Then point `plugins` at the absolute installed directory in `opencode.jsonc`:
@@ -59,7 +59,7 @@ Then point `plugins` at the absolute installed directory in `opencode.jsonc`:
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "/ABS/PATH/.local/share/opencode/stayAlive-v0.0.4",
+      "package": "/ABS/PATH/.local/share/opencode/stayAlive-v0.0.5",
       "options": {}
     }
   ]
@@ -265,6 +265,16 @@ Environment variables:
 - `STAYALIVE_DB` — override database path.
 - `STAYALIVE_SCOPE` or `STAYALIVE_PROJECT` — override the project scope identifier instead of deriving `project:<directory>`.
 
+## Security hardening (v0.0.5)
+
+See [`docs/SECURITY.md`](docs/SECURITY.md) for the full threat model. Highlights:
+- Collaboration identity private keys and stored message payload text are AES-256-GCM encrypted at rest inside SQLite using an owner-only sidecar master key (`<db>.stayalive-key`, mode0600) or injected `STAYALIVE_SECRET_KEY` / `STAYALIVE_SECRET_KEY_FILE`. Missing/permissive keys fail closed.
+- SQLite DB/WAL/SHM/journal files reject symlinks and are hardcoded to owner-only permissions; mailbox directories use0700 and inbox ingestion uses `O_NOFOLLOW|O_NONBLOCK` bounded fd reads, rejecting symlink/special/oversize malicious entries without archiving them.
+- Envelope profile v2 binds protocol/profile/identity encryption keys/link/message/seq/time/ephemeral key/nonce seed into HKDF transcript, derives AES-GCM nonce from HKDF, rejects zero DH secrets and remains backward-decryptable for legacy envelopes.
+- `auto.receive` can never be granted implicitly when approval capability lists are omitted.
+- Tool schemas enforce content/item/count bounds; failed transactions invalidate collaboration cache; prepared statement cache/search candidate scoring are bounded and optimized.
+- Host deployments should configure OpenCode tool-permission approval for pairing/send/revoke tools; scope labels remain organization boundaries within a trusted profile database rather than hostile multi-tenant isolation.
+
 ## Database
 
 Default location follows OpenCode's data directory conventions:
@@ -323,6 +333,8 @@ Four parameterized Aurora autonomous hierarchy regressions completed with zero f
 | `large_system_r4` | 6×2×8×50 | 19 | 48 | 2,400 | 446 | 96 / 4,800 | 198 | 61.0s |
 
 Additional high-intensity/cluster regressions also pass with zero failures/violations: `intensity_r5` 61 containers/2,880 items; `intensity_r6` 31 containers/6,000 items; optimized incremental task-item run `intensity_r6_optimized1` 31 containers/6,000 items zero violations; enlarged mixed suite `intensity_full_round3` store13,284 actions +1,100 encrypted messages +3 real OpenCode cycles; concurrent mixed `intensity_concurrent_round4`; cluster matrix `cluster_matrix_r1` three independent encrypted clusters simultaneously totaling68 containers/142 directives/2,370 items.
+
+Security-hardening regressions (`security_full_r2`, `security_large_r1`): isolated typecheck+118 tests, multi-container SQLite/collab/runtime suite failures=0; `security_large_r1`33 initial containers+66 lifecycle executions/64 directives/960 items zero violations with encrypted identities unlocking via0600 key sidecars across fresh containers. Collab oversized malicious spam files are now verified as removed rather than quarantined.
 
 Ultra-scale complex development + anthropomorphic restart survival lifecycle regressions (`scripts/docker-test/run_large_system_simulation.sh`, `large_system_lifecycle.mjs`): `hyper_system_r1` 16 domains×5 workers×12 directives×30 items with12 services/domain and3 sleep/wake cycles —97 initial containers +291 lifecycle container executions,192 encrypted directives,5,760 deliverables, zero failures/violations; `hyper_system_r2`24 domains×6 workers×8 directives×20 items with16 services/domain and3 lifecycles —169 initial containers +507 lifecycle executions,192 directives,3,840 deliverables, zero failures/violations. Each container is destroyed/recreated across wake cycles while recalling persisted memories/journal/tasks/goals, writing wake diary+reflection+handoff entries, and verifying exact heartbeat/memory/journal deltas and SQLite integrity on every node. See [`scripts/docker-test/README.md`](scripts/docker-test/README.md).
 

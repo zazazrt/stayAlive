@@ -3,6 +3,7 @@ import { createRequire } from "node:module"
 import os from "node:os"
 import path from "node:path"
 import { parseTaskContent, renderTaskContent, type TaskStatus } from "./tasks.ts"
+import { hardenSqliteSidecars, isMemorySqliteLocation, prepareSqliteDatabasePath } from "./storage-security.ts"
 
 export type MemoryKind =
   | "requirement"
@@ -846,10 +847,11 @@ export class MemoryStore {
   private connection(): SqliteDatabase {
     if (this.db) return this.db
     const sqlite = loadSqlite()
-    const isMemory = this.path === ":memory:" || this.path.startsWith("file:")
-    if (!isMemory) mkdirSync(path.dirname(this.path), { recursive: true })
+    const isMemory = isMemorySqliteLocation(this.path)
+    if (!isMemory) prepareSqliteDatabasePath(this.path)
     const db = new sqlite.DatabaseSync(this.path)
     try {
+      if (!isMemory) hardenSqliteSidecars(this.path)
       // Connection/setup PRAGMAs such as cache_size/journal_mode may need database locks while another container opens the same file.
       execWithBusyRetry(db, "PRAGMA busy_timeout = 50")
       execWithBusyRetry(db, "PRAGMA foreign_keys = ON")
@@ -861,6 +863,7 @@ export class MemoryStore {
         // which is dramatically faster on NAS/overlay filesystems where stayAlive databases often live.
         execWithBusyRetry(db, "PRAGMA synchronous = NORMAL")
         execWithBusyRetry(db, "PRAGMA wal_autocheckpoint = 1000")
+        hardenSqliteSidecars(this.path)
       }
       // Existing up-to-date databases skip DDL and avoid taking a write lock on every process/session open.
       if (!schemaReady(db)) {
@@ -898,12 +901,18 @@ export class MemoryStore {
     }
     this.db = db
     this.statements = new Map()
+    if (!isMemory) hardenSqliteSidecars(this.path)
     return db
   }
 
   private cachedStatement(db: SqliteDatabase, sql: string): SqliteStatement {
     let statement = this.statements.get(sql)
     if (!statement) {
+      // Bound the prepared-statement cache so dynamic query variants cannot grow memory forever.
+      if (this.statements.size >= 256) {
+        const oldest = this.statements.keys().next().value
+        if (oldest !== undefined) this.statements.delete(oldest)
+      }
       statement = db.prepare(sql)
       this.statements.set(sql, statement)
     }
@@ -1998,27 +2007,33 @@ export class MemoryStore {
       records.push(...this.readRows(db, kind, where, params, fetchLimit))
     }
 
-    let filtered = records
     if (needle) {
+      // Score each candidate once before sorting; previously every comparator invocation
+      // allocated facades and rescanned content/title/tags for both operands.
       const lowerNeedle = needle.toLowerCase()
-      filtered = records.filter((record) => searchableText(record).includes(lowerNeedle))
-      filtered.sort(
+      const scored = records
+        .filter((record) => searchableText(record).includes(lowerNeedle))
+        .map((record, insertionIndex) => {
+          const facade = this.toFacade({ ...record })
+          return { record, facade, score: this.score(facade, needle), insertionIndex }
+        })
+      scored.sort(
         (a, b) =>
-          this.score(this.toFacade(b), needle) - this.score(this.toFacade(a), needle) ||
-          Number(b.pinned) - Number(a.pinned) ||
-          b.importance - a.importance ||
-          b.updated_at - a.updated_at,
+          b.score - a.score ||
+          Number(b.facade.pinned) - Number(a.facade.pinned) ||
+          b.facade.importance - a.facade.importance ||
+          b.facade.updated_at - a.facade.updated_at ||
+          a.insertionIndex - b.insertionIndex,
       )
-    } else {
-      filtered.sort(
-        (a, b) =>
-          Number(b.pinned) - Number(a.pinned) ||
-          b.importance - a.importance ||
-          b.updated_at - a.updated_at,
-      )
+      return scored.slice(0, limit).map((item) => this.toFacade({ ...item.record }))
     }
-
-    return filtered.slice(0, limit).map((record) => this.toFacade({ ...record }))
+    records.sort(
+      (a, b) =>
+        Number(b.pinned) - Number(a.pinned) ||
+        b.importance - a.importance ||
+        b.updated_at - a.updated_at,
+    )
+    return records.slice(0, limit).map((record) => this.toFacade({ ...record }))
   }
 
   searchTokenGroups(

@@ -2,7 +2,7 @@
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-VERSION="0.0.4"
+VERSION="0.0.5"
 TARGET=${1:-"$HOME/.local/share/opencode/stayAlive-v$VERSION"}
 
 mkdir -p "$TARGET"

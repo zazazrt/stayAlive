@@ -12,9 +12,20 @@ import {
   verify,
   type KeyObject,
 } from "node:crypto"
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, opendirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { hostname } from "node:os"
 import path from "node:path"
+import {
+  AtRestSecrets,
+  ensurePrivateDirectory,
+  ensurePrivateSubdirectory,
+  hardenSqliteSidecars,
+  readRegularFileNoFollow,
+  removeUnsafeMailboxEntry,
+  StorageSecurityError,
+  TransientMailboxReadError,
+  UnsafeMailboxEntryError,
+} from "./storage-security.ts"
 
 const COLLAB_META_KEY = "collab.state.v1"
 const COLLAB_STATE_VERSION = 1
@@ -22,6 +33,10 @@ const TOKEN_PREFIX = "sac1."
 const ENVELOPE_TOKEN_PREFIX = "sae1."
 const TOKEN_DOMAIN = "stayAlive-collab-token-v1"
 const ENVELOPE_DOMAIN = "stayAlive-collab-envelope-v1"
+const ENVELOPE_ENCRYPTION_V2 = "x25519-hkdf-transcript-aes256gcm-v2"
+const ENVELOPE_KDF_SALT_V2 = "stayAlive-collab-envelope-kdf-salt-v2"
+const MAX_MAILBOX_ARCHIVED_FILES = 500
+const MAX_MAILBOX_SCAN_ENTRIES = 5000
 const MAX_TOKEN_CHARS = 65536
 const MAX_ENVELOPE_PLAINTEXT_RATIO = 0.55
 const MAX_SEQ_WINDOW = 1024
@@ -31,6 +46,11 @@ const MAX_INVITES_LISTED = 10
 const MAX_CAPS_PER_LIST = 16
 const MAX_CAPABILITY_LIST_CHARS = 512
 const LIB_VERSION = "stayAlive-collab-v1"
+const COLLAB_IDENTITY_SIGNING_CONTEXT = "collab.identity.signingPrivate"
+const COLLAB_IDENTITY_ENCRYPTION_CONTEXT = "collab.identity.encryptionPrivate"
+function collabMessagePayloadContext(messageId: string, linkId: string): string {
+  return `collab.message.payload:${messageId}:${linkId}`
+}
 
 export const COLLAB_CAPABILITY_CATALOG = [
   "message.send",
@@ -206,6 +226,7 @@ interface SignedResponsePayload {
 }
 
 interface CollabEnvelope {
+  readonly enc?: typeof ENVELOPE_ENCRYPTION_V2
   v: typeof LIB_VERSION
   id: string
   sender: string
@@ -609,6 +630,7 @@ function decodeSignedToken(token: unknown): SignedInvitePayload | SignedResponse
 function envelopeAad(envelope: CollabEnvelope): Buffer {
   return Buffer.from(
     stableStringify({
+      ...(envelope.enc ? { enc: envelope.enc } : {}),
       v: envelope.v,
       id: envelope.id,
       sender: envelope.sender,
@@ -624,6 +646,7 @@ function envelopeAad(envelope: CollabEnvelope): Buffer {
 
 function envelopeSignInput(envelope: CollabEnvelope): string {
   return `${ENVELOPE_DOMAIN}\n${stableStringify({
+    ...(envelope.enc ? { enc: envelope.enc } : {}),
     v: envelope.v,
     id: envelope.id,
     sender: envelope.sender,
@@ -642,6 +665,55 @@ function encodeEnvelopeToken(envelope: CollabEnvelope): string {
   return `${ENVELOPE_TOKEN_PREFIX}${encodeBase64Url(Buffer.from(stableStringify(envelope)))}`
 }
 
+function assertNonZeroDhSecret(shared: Buffer, label: string): void {
+  if (!Buffer.isBuffer(shared) || shared.length !== 32 || shared.every((byte) => byte === 0)) {
+    throw new CollabError(`invalid ${label}: weak/zero Diffie-Hellman shared secret`)
+  }
+}
+
+function deriveEnvelopeV2Material(input: {
+  readonly shared: Buffer
+  readonly senderEncryptionPublic: string
+  readonly recipientEncryptionPublic: string
+  readonly envelope: {
+    readonly v: string
+    readonly id: string
+    readonly sender: string
+    readonly recipient: string
+    readonly linkId: string
+    readonly seq: number
+    readonly sentAt: number
+    readonly ephemeralPublic: string
+    readonly nonce: string
+  }
+}): { readonly key: Buffer; readonly iv: Buffer } {
+  const { envelope } = input
+  const transcript = stableStringify({
+    protocol: envelope.v,
+    encryption: ENVELOPE_ENCRYPTION_V2,
+    sender: envelope.sender,
+    recipient: envelope.recipient,
+    senderEncryptionPublic: input.senderEncryptionPublic,
+    recipientEncryptionPublic: input.recipientEncryptionPublic,
+    linkId: envelope.linkId,
+    messageId: envelope.id,
+    seq: envelope.seq,
+    sentAt: envelope.sentAt,
+    ephemeralPublic: envelope.ephemeralPublic,
+    nonceSeed: envelope.nonce,
+  })
+  const material = Buffer.from(
+    hkdfSync(
+      "sha256",
+      input.shared,
+      Buffer.from(ENVELOPE_KDF_SALT_V2),
+      Buffer.from(`stayAlive-collab-envelope-kdf-v2\n${transcript}`),
+      44,
+    ),
+  )
+  return { key: material.subarray(0, 32), iv: material.subarray(32, 44) }
+}
+
 function identityPublicForToken(identity: CollabIdentityRecord): CollabNodePublicInfo {
   return {
     nodeId: identity.nodeId,
@@ -654,32 +726,44 @@ function identityPublicForToken(identity: CollabIdentityRecord): CollabNodePubli
 export class CollabService {
   private state: CollabState | undefined
   private stateRaw: string | undefined
-  private databasePermissionsSecured = false
   private readonly options: CollabServiceOptions
   private readonly now: () => number
+  private readonly secrets: AtRestSecrets
 
   constructor(options: CollabServiceOptions) {
     this.options = options
     this.now = options.now ?? Date.now
+    this.secrets = new AtRestSecrets(options.store.path ?? "", options.store)
+    this.secureDatabaseFiles()
+  }
+
+  private invalidateStateCache(): void {
+    this.state = undefined
+    this.stateRaw = undefined
   }
 
   private runExclusive<T>(fn: () => T): T {
     const store = this.options.store
-    return typeof store.withTransaction === "function" ? store.withTransaction(fn) : fn()
+    try {
+      return typeof store.withTransaction === "function" ? store.withTransaction(fn) : fn()
+    } catch (error) {
+      // Any failed transaction may have mutated this.state in place before SQLite rolled back.
+      // Drop the in-memory cache so the next operation reloads authoritative durable state.
+      this.invalidateStateCache()
+      throw error
+    }
   }
 
   private secureDatabaseFiles(): void {
-    if (this.databasePermissionsSecured) return
     const dbPath = this.options.store.path
-    if (!dbPath || dbPath === ":memory:" || dbPath.startsWith("file:")) return
-    for (const candidate of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
-      try {
-        if (existsSync(candidate)) chmodSync(candidate, 0o600)
-      } catch {
-        // Best-effort hardening; filesystem ACLs still govern permissions.
-      }
+    if (!dbPath) return
+    try {
+      hardenSqliteSidecars(dbPath)
+    } catch (error) {
+      throw new CollabError(
+        `could not secure collaboration database files: ${error instanceof Error ? error.message : String(error)}`,
+      )
     }
-    this.databasePermissionsSecured = true
   }
 
   private loadState(): CollabState {
@@ -701,16 +785,51 @@ export class CollabService {
       ) {
         throw new Error("bad shape")
       }
+      let identity: CollabIdentityRecord | undefined
+      if (parsed.identity !== undefined) {
+        const rawIdentity = parsed.identity as Partial<CollabIdentityRecord> | null
+        if (
+          !rawIdentity ||
+          typeof rawIdentity !== "object" ||
+          typeof rawIdentity.signingPrivate !== "string" ||
+          typeof rawIdentity.encryptionPrivate !== "string"
+        ) {
+          throw new Error("bad identity shape")
+        }
+        identity = {
+          ...(rawIdentity as CollabIdentityRecord),
+          signingPrivate: this.secrets.decryptString(rawIdentity.signingPrivate, COLLAB_IDENTITY_SIGNING_CONTEXT),
+          encryptionPrivate: this.secrets.decryptString(rawIdentity.encryptionPrivate, COLLAB_IDENTITY_ENCRYPTION_CONTEXT),
+        }
+      }
+      const messages = parsed.messages.map((rawMessage) => {
+        if (
+          !rawMessage ||
+          typeof rawMessage !== "object" ||
+          typeof rawMessage.payloadText !== "string" ||
+          typeof rawMessage.id !== "string" ||
+          typeof rawMessage.linkId !== "string"
+        ) {
+          throw new Error("bad message shape")
+        }
+        return {
+          ...rawMessage,
+          payloadText: this.secrets.decryptString(
+            rawMessage.payloadText,
+            collabMessagePayloadContext(rawMessage.id, rawMessage.linkId),
+          ),
+        }
+      })
       this.state = {
         version: COLLAB_STATE_VERSION,
-        identity: parsed.identity,
+        identity,
         invites: parsed.invites,
         links: parsed.links.map((link) => ({
           ...link,
           inboundSeenSeqs: Array.isArray(link.inboundSeenSeqs) ? link.inboundSeenSeqs : [],
           autoDeliveryTimes: Array.isArray(link.autoDeliveryTimes) ? link.autoDeliveryTimes : [],
         })),
-        messages: parsed.messages,
+        messages,
         acceptedTasks: Array.isArray(parsed.acceptedTasks)
           ? parsed.acceptedTasks
               .filter(
@@ -736,15 +855,36 @@ export class CollabService {
       }
       this.stateRaw = raw
       return this.state
-    } catch {
+    } catch (error) {
+      if (error instanceof StorageSecurityError) {
+        throw new CollabError(`collaboration state secrets could not be unlocked: ${error.message}`)
+      }
       throw new CollabError("collaboration state is corrupt; refusing to continue to avoid losing trust links")
     }
+  }
+
+  private encodeStateForStorage(state: CollabState): string {
+    const identity = state.identity
+      ? {
+          ...state.identity,
+          signingPrivate: this.secrets.encryptString(state.identity.signingPrivate, COLLAB_IDENTITY_SIGNING_CONTEXT),
+          encryptionPrivate: this.secrets.encryptString(state.identity.encryptionPrivate, COLLAB_IDENTITY_ENCRYPTION_CONTEXT),
+        }
+      : undefined
+    const messages = state.messages.map((message) => ({
+      ...message,
+      payloadText: this.secrets.encryptString(
+        message.payloadText,
+        collabMessagePayloadContext(message.id, message.linkId),
+      ),
+    }))
+    return JSON.stringify({ ...state, identity, messages })
   }
 
   private saveState(): void {
     const state = this.loadState()
     this.pruneState(state)
-    const encoded = JSON.stringify(state)
+    const encoded = this.encodeStateForStorage(state)
     this.options.store.setMeta(COLLAB_META_KEY, encoded)
     this.stateRaw = encoded
     this.secureDatabaseFiles()
@@ -1123,6 +1263,20 @@ export class CollabService {
     })
   }
 
+  private persistExpiredInvitation(inviteId: string): boolean {
+    return this.runExclusive(() => {
+      const state = this.loadState()
+      const invite = state.invites.find((item) => item.id === inviteId)
+      if (!invite || invite.direction !== "incoming") return false
+      const now = this.now()
+      if (invite.status !== "awaiting_local_authorization" || now <= invite.expiresAt) return false
+      invite.status = "expired"
+      invite.updatedAt = now
+      this.saveState()
+      return true
+    })
+  }
+
   authorizeInvite(
     inviteId: string,
     input: {
@@ -1133,6 +1287,7 @@ export class CollabService {
       readonly reason?: string
     },
   ): CollabInviteView & { readonly responseToken?: string } {
+    if (this.persistExpiredInvitation(inviteId)) throw new CollabError("collaboration request has expired")
     return this.runExclusive(() => {
 
     const identity = this.privateIdentity()
@@ -1143,12 +1298,7 @@ export class CollabService {
     if (invite.status !== "awaiting_local_authorization") {
       throw new CollabError(`request is not awaiting authorization (status=${invite.status})`)
     }
-    if (now > invite.expiresAt) {
-      invite.status = "expired"
-      invite.updatedAt = now
-      this.saveState()
-      throw new CollabError("collaboration request has expired")
-    }
+    if (now > invite.expiresAt) throw new CollabError("collaboration request has expired")
     if (!invite.initiator) throw new CollabError("collaboration request is missing initiator identity")
     const initiator = this.sanitizeStoredNodeInfo(invite.initiator, "initiator")
     if (!input.approve) {
@@ -1158,9 +1308,13 @@ export class CollabService {
       this.saveState()
       return this.inviteView(invite)
     }
+    // Dangerous relay capability requires explicit approval even when the caller approves the invite.
+    // Omitting approved lists may default only ordinary requested capabilities; auto.receive never defaults on.
+    const requestedDefaults = invite.requestedCapabilities.filter((capability) => capability !== "auto.receive")
+    const offeredDefaults = invite.offeredCapabilities.filter((capability) => capability !== "auto.receive")
     const approvedRequested = normalizeCapabilityList(
       input.approvedRequestedCapabilities,
-      invite.requestedCapabilities,
+      requestedDefaults,
       "approvedRequestedCapabilities",
     )
     if (approvedRequested.some((cap) => !invite.requestedCapabilities.includes(cap))) {
@@ -1168,7 +1322,7 @@ export class CollabService {
     }
     const approvedOffered = normalizeCapabilityList(
       input.approvedOfferedCapabilities,
-      invite.offeredCapabilities,
+      offeredDefaults,
       "approvedOfferedCapabilities",
     )
     if (approvedOffered.some((cap) => !invite.offeredCapabilities.includes(cap))) {
@@ -1458,10 +1612,12 @@ export class CollabService {
     const recipientKey = parsePublicKey(link.peer.encryptionPublic, "x25519", "peer encryption key")
     const ephemeral = generateKeyPairSync("x25519")
     const shared = diffieHellman({ privateKey: ephemeral.privateKey, publicKey: recipientKey })
-    const nonce = randomBytes(12)
-    const nonceText = encodeBase64Url(nonce)
+    assertNonZeroDhSecret(shared, "recipient ephemeral Diffie-Hellman exchange")
+    const nonceSeed = randomBytes(16)
+    const nonceText = encodeBase64Url(nonceSeed)
     const ephemeralPublic = exportPublicKey(ephemeral.publicKey)
     const headerSeed: CollabEnvelope = {
+      enc: ENVELOPE_ENCRYPTION_V2,
       v: LIB_VERSION,
       id: messageId,
       sender: identity.nodeId,
@@ -1475,20 +1631,17 @@ export class CollabService {
       tag: "",
       signature: "",
     }
-    const key = Buffer.from(
-      hkdfSync(
-        "sha256",
-        shared,
-        Buffer.from(`${link.id}:${messageId}`),
-        Buffer.from(`${LIB_VERSION}|${identity.nodeId}|${link.peer.nodeId}|${link.id}|${messageId}|${seq}`),
-        32,
-      ),
-    )
+    const { key, iv } = deriveEnvelopeV2Material({
+      shared,
+      senderEncryptionPublic: identity.encryptionPublic,
+      recipientEncryptionPublic: link.peer.encryptionPublic,
+      envelope: headerSeed,
+    })
     const inner: Record<string, unknown> = { type, payload: JSON.parse(payloadText) as unknown }
     if (threadId) inner.threadId = threadId
     if (replyTo) inner.replyTo = replyTo
     const plaintext = Buffer.from(JSON.stringify(inner), "utf8")
-    const cipher = createCipheriv("aes-256-gcm", key, nonce)
+    const cipher = createCipheriv("aes-256-gcm", key, iv)
     cipher.setAAD(envelopeAad(headerSeed))
     const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()])
     const tag = cipher.getAuthTag()
@@ -1520,6 +1673,10 @@ export class CollabService {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new CollabError("invalid encrypted envelope")
     const record = raw as Record<string, unknown>
     if (record.v !== LIB_VERSION) throw new CollabError("unsupported envelope protocol")
+    if (record.enc !== undefined && record.enc !== ENVELOPE_ENCRYPTION_V2) {
+      throw new CollabError("unsupported envelope encryption profile")
+    }
+    const enc = record.enc === ENVELOPE_ENCRYPTION_V2 ? ENVELOPE_ENCRYPTION_V2 : undefined
     const id = typeof record.id === "string" ? record.id : ""
     if (!/^msg_[A-Za-z0-9_-]{12,64}$/.test(id)) throw new CollabError("invalid envelope message id")
     const linkId = typeof record.linkId === "string" ? record.linkId : ""
@@ -1541,6 +1698,7 @@ export class CollabService {
     decodeBase64Url(tag, 64, "envelope tag")
     decodeBase64Url(signature, 256, "envelope signature")
     return {
+      ...(enc ? { enc } : {}),
       v: LIB_VERSION,
       id,
       sender,
@@ -1583,21 +1741,39 @@ export class CollabService {
       const ephemeralKey = parsePublicKey(envelope.ephemeralPublic, "x25519", "ephemeral key")
       const privateKey = parsePrivateKey(identity.encryptionPrivate, "x25519", "encryptionPrivate")
       shared = diffieHellman({ privateKey, publicKey: ephemeralKey })
+      assertNonZeroDhSecret(shared, "envelope Diffie-Hellman exchange")
     } catch {
       throw new CollabError("could not derive envelope decryption key")
     }
-    const key = Buffer.from(
-      hkdfSync(
-        "sha256",
+    let key: Buffer
+    let encryptionIv: Buffer
+    if (envelope.enc === ENVELOPE_ENCRYPTION_V2) {
+      const nonceSeed = decodeBase64Url(envelope.nonce, 64, "nonce seed")
+      if (nonceSeed.length !== 16) throw new CollabError("invalid encrypted envelope nonce seed")
+      const material = deriveEnvelopeV2Material({
         shared,
-        Buffer.from(`${link.id}:${envelope.id}`),
-        Buffer.from(`${LIB_VERSION}|${envelope.sender}|${identity.nodeId}|${link.id}|${envelope.id}|${envelope.seq}`),
-        32,
-      ),
-    )
+        senderEncryptionPublic: link.peer.encryptionPublic,
+        recipientEncryptionPublic: identity.encryptionPublic,
+        envelope,
+      })
+      key = material.key
+      encryptionIv = material.iv
+    } else {
+      // Legacy v1 envelopes remain decryptable for existing authorized links/databases.
+      key = Buffer.from(
+        hkdfSync(
+          "sha256",
+          shared,
+          Buffer.from(`${link.id}:${envelope.id}`),
+          Buffer.from(`${LIB_VERSION}|${envelope.sender}|${identity.nodeId}|${link.id}|${envelope.id}|${envelope.seq}`),
+          32,
+        ),
+      )
+      encryptionIv = decodeBase64Url(envelope.nonce, 64, "nonce")
+    }
     let plaintext: Buffer
     try {
-      const decipher = createDecipheriv("aes-256-gcm", key, decodeBase64Url(envelope.nonce, 64, "nonce"))
+      const decipher = createDecipheriv("aes-256-gcm", key, encryptionIv)
       decipher.setAAD(envelopeAad(envelope))
       decipher.setAuthTag(decodeBase64Url(envelope.tag, 64, "tag"))
       plaintext = Buffer.concat([
@@ -1788,15 +1964,12 @@ export class CollabService {
     let deliveryError: string | undefined
     if (this.options.mailboxDir) {
       try {
-        const inboxDir = path.join(this.options.mailboxDir, "inbox", prepared.peerNodeId)
-        mkdirSync(inboxDir, { recursive: true, mode: 0o700 })
-        try {
-          chmodSync(inboxDir, 0o700)
-        } catch {}
+        const mailboxRoot = this.options.mailboxDir
+        const inboxDir = ensurePrivateSubdirectory(mailboxRoot, "inbox", prepared.peerNodeId)
         const filename = `${String(prepared.now).padStart(16, "0")}-${String(prepared.seq).padStart(8, "0")}-${prepared.messageId}.sac`
         const tempPath = path.join(inboxDir, `.${prepared.messageId}.tmp`)
         mailboxPath = path.join(inboxDir, filename)
-        writeFileSync(tempPath, prepared.envelopeToken, { encoding: "utf8", mode: 0o600 })
+        writeFileSync(tempPath, prepared.envelopeToken, { encoding: "utf8", mode: 0o600, flag: "wx" })
         renameSync(tempPath, mailboxPath)
         transport = "mailbox"
       } catch (error) {
@@ -1825,25 +1998,45 @@ export class CollabService {
     return this.storeInbound(envelope)
   }
 
-  private moveMailboxFile(source: string, targetDir: string): void {
-    mkdirSync(targetDir, { recursive: true, mode: 0o700 })
-    try {
-      chmodSync(targetDir, 0o700)
-    } catch {}
+  private moveMailboxFile(source: string, targetKind: "processed" | "quarantine", nodeId: string): void {
+    if (!this.options.mailboxDir) throw new CollabError("mailbox transport is not configured")
+    const targetDir = ensurePrivateSubdirectory(this.options.mailboxDir, targetKind, nodeId)
     const base = path.basename(source)
     let target = path.join(targetDir, `${Date.now()}-${randomBytes(4).toString("hex")}-${base}`)
     if (existsSync(target)) target = `${target}.${randomBytes(4).toString("hex")}`
     renameSync(source, target)
+  }
+
+  private pruneMailboxArchiveDir(targetDir: string): void {
     try {
       const archived = readdirSync(targetDir)
         .filter((name) => name.endsWith(".sac"))
         .sort()
-      const maxArchivedFiles = 500
-      for (const old of archived.slice(0, Math.max(0, archived.length - maxArchivedFiles))) {
+      for (const old of archived.slice(0, Math.max(0, archived.length - MAX_MAILBOX_ARCHIVED_FILES))) {
         rmSync(path.join(targetDir, old), { force: true })
       }
     } catch {
       // Archive retention cleanup is best-effort and must not invalidate an already accepted message.
+    }
+  }
+
+  private secureMailboxDirectory(dirPath: string): void {
+    try {
+      ensurePrivateDirectory(dirPath)
+    } catch (error) {
+      throw new CollabError(
+        `collaboration mailbox directory failed security checks: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+  }
+
+  private secureMailboxSubdirectory(rootDir: string, ...segments: string[]): string {
+    try {
+      return ensurePrivateSubdirectory(rootDir, ...segments)
+    } catch (error) {
+      throw new CollabError(
+        `collaboration mailbox directory failed security checks: ${error instanceof Error ? error.message : String(error)}`,
+      )
     }
   }
 
@@ -1852,41 +2045,111 @@ export class CollabService {
       throw new CollabError("mailbox transport is not configured; use encrypted envelope tokens manually")
     }
     const identity = this.ensureIdentity()
-    const inboxDir = path.join(this.options.mailboxDir, "inbox", identity.nodeId)
+    const mailboxRoot = this.options.mailboxDir
+    this.secureMailboxDirectory(mailboxRoot)
+    const inboxDir = path.join(mailboxRoot, "inbox", identity.nodeId)
     if (!existsSync(inboxDir)) return { processed: [], rejectedFiles: [], remainingFiles: 0 }
-    let entries: string[]
+    this.secureMailboxSubdirectory(mailboxRoot, "inbox")
+    this.secureMailboxDirectory(inboxDir)
+    const maxFiles = Math.max(1, Math.min(500, Math.floor(input.maxFiles ?? 100)))
+    const entries: string[] = []
+    let seenEntries = 0
+    let scanTruncated = false
+    let directoryHandle: ReturnType<typeof opendirSync> | undefined
     try {
-      entries = readdirSync(inboxDir)
-        .filter((name) => !name.startsWith(".") && name.endsWith(".sac"))
-        .sort()
+      directoryHandle = opendirSync(inboxDir)
+      let rawEntriesScanned = 0
+      for (;;) {
+        const entry = directoryHandle.readSync()
+        if (!entry) break
+        if (rawEntriesScanned >= MAX_MAILBOX_SCAN_ENTRIES) {
+          scanTruncated = true
+          break
+        }
+        rawEntriesScanned += 1
+        if (entry.name.startsWith(".") || !entry.name.endsWith(".sac")) continue
+        seenEntries += 1
+        entries.push(entry.name)
+      }
     } catch {
       throw new CollabError("could not read collaboration inbox")
+    } finally {
+      try {
+        directoryHandle?.closeSync()
+      } catch {
+        // ignore directory close failure after read completion/error
+      }
     }
-    const maxFiles = Math.max(1, Math.min(500, Math.floor(input.maxFiles ?? 100)))
+    entries.sort()
     const batch = entries.slice(0, maxFiles)
     const processed: CollabMessageView[] = []
     const rejectedFiles: { readonly file: string; readonly reason: string }[] = []
+    const processedTargetDir = path.join(mailboxRoot, "processed", identity.nodeId)
+    const quarantineTargetDir = path.join(mailboxRoot, "quarantine", identity.nodeId)
+    let movedProcessed = false
+    let movedRejected = false
     for (const name of batch) {
       const sourcePath = path.join(inboxDir, name)
+      let preserveForQuarantine = true
       try {
-        const info = statSync(sourcePath)
-        if (!info.isFile()) continue
-        if (info.size > this.options.maxEnvelopeChars + 1024) throw new CollabError("mailbox envelope file exceeds size limit")
-        const token = readFileSync(sourcePath, "utf8").trim()
+        let linkInfo
+        try {
+          linkInfo = lstatSync(sourcePath)
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code
+          if (code === "ENOENT") {
+            preserveForQuarantine = false
+            throw new CollabError("mailbox entry disappeared before read")
+          }
+          throw new TransientMailboxReadError(`cannot inspect mailbox entry: ${code ?? String(error)}`)
+        }
+        if (linkInfo.isSymbolicLink() || !linkInfo.isFile()) {
+          preserveForQuarantine = false
+          rejectedFiles.push({ file: name, reason: "unsafe non-regular mailbox entry rejected" })
+          removeUnsafeMailboxEntry(sourcePath)
+          continue
+        }
+        const maxBytes = this.options.maxEnvelopeChars + 1024
+        if (linkInfo.size > maxBytes) {
+          preserveForQuarantine = false
+          rejectedFiles.push({ file: name, reason: "mailbox envelope file exceeds size limit; removed" })
+          removeUnsafeMailboxEntry(sourcePath)
+          continue
+        }
+        const token = readRegularFileNoFollow(sourcePath, maxBytes).toString("utf8").trim()
         const view = this.receiveEnvelopeToken(token)
         processed.push(view)
-        this.moveMailboxFile(sourcePath, path.join(this.options.mailboxDir, "processed", identity.nodeId))
+        this.moveMailboxFile(sourcePath, "processed", identity.nodeId)
+        movedProcessed = true
       } catch (error) {
+        if (error instanceof TransientMailboxReadError) {
+          // Keep legitimate queued mail in place for retry instead of deleting/quarantining on transient fd/IO errors.
+          continue
+        }
+        if (error instanceof UnsafeMailboxEntryError || error instanceof StorageSecurityError) preserveForQuarantine = false
         const reason = collabPreview(error instanceof Error ? error.message : String(error), 300)
         rejectedFiles.push({ file: name, reason })
-        try {
-          this.moveMailboxFile(sourcePath, path.join(this.options.mailboxDir, "quarantine", identity.nodeId))
-        } catch {
-          // Leave file in place rather than silently trusting it.
+        if (preserveForQuarantine) {
+          try {
+            this.moveMailboxFile(sourcePath, "quarantine", identity.nodeId)
+            movedRejected = true
+          } catch {
+            // Leave file in place rather than silently trusting it.
+          }
+        } else {
+          removeUnsafeMailboxEntry(sourcePath)
         }
       }
     }
-    return { processed, rejectedFiles, remainingFiles: Math.max(0, entries.length - batch.length) }
+    if (movedProcessed) this.pruneMailboxArchiveDir(processedTargetDir)
+    if (movedRejected) this.pruneMailboxArchiveDir(quarantineTargetDir)
+    return {
+      processed,
+      rejectedFiles,
+      remainingFiles: scanTruncated
+        ? Math.max(seenEntries - batch.length + 1, batch.length ? batch.length : 1)
+        : Math.max(0, seenEntries - batch.length),
+    }
   }
 
   listMessages(filter: {

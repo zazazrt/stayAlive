@@ -128,6 +128,17 @@ hyper_system_r2：
 
 拟人化存活证据：每个节点跨独立容器销毁/重建保留身份、记忆索引、journal、任务清单、目标完成状态与worker_state；重启后先召回再写wake diary与sleep handoff；验证无数据丢失、无重复key、无heartbeat漂移。
 
+### v0.0.5 深度结构优化与安全强化验证（2027-01-01）
+
+安全控制：collab身份私钥与消息payload SQLite字段级AES-256-GCM静态加密（独立0600 `.stayalive-key`或STAYALIVE_SECRET_KEY/STAYALIVE_SECRET_KEY_FILE）；DB及WAL/SHM权限0600并拒绝symlink；mailbox O_NOFOLLOW/O_NONBLOCK fd读取、lstat拒绝symlink/非普通文件、超大恶意文件直接删除不入quarantine、目录0700、扫描上限5000/批；envelope v2 transcript绑定HKDF+派生nonce+零DH拒绝+legacy兼容；auto.receive默认绝不隐式授予；失败事务清缓存+过期状态先提交；工具schema资源边界；prepared statement LRU256与search单次评分优化。
+
+回归：
+- 本地与隔离容器 typecheck +112 tests pass；安全专测覆盖at-rest密文/fail-closed缺key/权限过宽key、symlink与oversize mailbox、auto.receive隐式拒绝、expired持久化/cache rollback、SQLite symlink拒绝。
+- `security_full_r1`：首次运行发现旧verify脚本仍预期4个oversize恶意spam进入quarantine，而新安全策略按设计直接删除防磁盘放大；collab verify报quarantine count20/24（其余store/runtime正常）。已更新verify_collab断言：20 corrupt quarantine +4 oversize removed，保留失败记录作为策略变更证据。
+- `security_full_r2`：isolated unit tests+store8 agents×2 waves×25 rounds+collab2 waves240/320加密消息（wave0 corrupted quarantine20/oversize removed4）+runtime2 cycles；failures=0 resultFiles89。
+- `security_large_r1`：8 domains×3 workers×8 directives×15 items，33 initial containers +66 lifecycle containers（2 cycles）；64加密指令/960交付项/264加密mailbox文件；failures=0 verifyExitCode=0 violations=[]；66 lifecycle wakes全部heartbeat/memory/journal delta精确(+1,+1,+2)且encrypted identity跨新容器解锁正常；root stateChars337785 bounded；173.6s。
+- **最终代码复核**：`security_unit_final`隔离容器 typecheck+118 tests（117 pass/1 skip=NAS ACL无法模拟EACCES）；`security_full_r5` failures=0 resultFiles89；`security_large_r3`16 initial containers+32 lifecycle containers（2 cycles），30 directives/300 items/125 mailbox files；failures=0 verifyExitCode=0 violations=[]；32 wakes全部violations=[]及delta精确；root DB与`.stayalive-key`实测均mode `600`。
+
 ## 已验证基线（remote_full_r3 / runtime_r2）
 
 - `remote_full_r3`: unit container pass 106 tests；24 store 容器任务（8 agents ×3 waves×45 rounds）11,376 actions，0 errors，505 records，0 duplicate key，SQLite integrity ok；collab 2 waves共560条加密消息 exactly-once delivered，每wave24恶意spam全部 quarantine；failures=0。

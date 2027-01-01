@@ -1,0 +1,56 @@
+# stayAlive Security Architecture and Threat Model (v0.0.5)
+
+stayAlive stores long-lived agent memory, lifecycle state, hierarchical collaboration links and encrypted conversations in local SQLite plus an optional filesystem mailbox. Security hardening assumes **one trusted OS user/OpenCode profile owns a database**, while still reducing damage from local file copies, mailbox tampering, prompt-triggered dangerous capability grants and accidental data leakage.
+
+## Implemented controls
+
+### 1. Explicit authorization and capability separation
+- Ed25519 signing identity + X25519 encryption identity; `nodeId` is derived from the signing public key fingerprint binding.
+- Invite creation, acceptance, explicit local authorization, signed response verification and completion remain separate steps. No link becomes active merely by receiving a token.
+- Capabilities are directional (`canCall` vs `canBeCalled`) and only shrink during negotiation; management hierarchy enforces single-parent links, delegated depth budgets and ancestor-chain cycle checks.
+- `auto.receive` is **never granted implicitly**: even when an approver omits `approved_requested_capabilities` / `approved_offered_capabilities`, dangerous idle relay capability is excluded unless explicitly listed in the approval arrays. Messages otherwise remain pending for explicit read/sync and never execute/reply automatically.
+- Failed authorization mutations invalidate the in-memory collab state cache so SQLite rollback cannot leave phantom links/messages/revocations in memory; expired invitations persist their terminal `expired` status before returning an error.
+
+### 2. Envelope cryptography v2
+New envelopes use encryption profile `x25519-hkdf-transcript-aes256gcm-v2`:
+- Ephemeral X25519 sender key against recipient X25519 encryption key; all-zero/low-order shared secrets are rejected.
+- HKDF-SHA256 derives both the AES-256-GCM key and 12-byte nonce from a transcript bound to protocol/encryption profile, sender/recipient node ids, sender/recipient encryption public keys, link id, message id, sequence, timestamp, ephemeral public key and random nonce seed.
+- Ed25519 signature covers encryption profile, routing/message metadata, ciphertext and tag; AES-GCM AAD binds authenticated header fields.
+- Replay protection uses message-id uniqueness plus per-link monotonic sequence sliding window (1024 sequences).
+- Legacy v1 envelopes remain decryptable only for existing authorized links/databases; new sends always use v2.
+
+### 3. Encryption at rest for collaboration secrets
+Private identity keys (`signingPrivate`, `encryptionPrivate`) and stored message payload text are encrypted field-by-field with AES-256-GCM before being written into `collab.state.v1`. Every field is bound to its semantic context (`collab.identity.signingPrivate`, `collab.identity.encryptionPrivate`, or `collab.message.payload:<messageId>:<linkId>`) through both HKDF subkey derivation and AEAD associated data so ciphertext cannot be transplanted between identities/messages/fields:
+- Random 256-bit master key lives outside SQLite at `<dbPath>.stayalive-key` with mode `0600`, created atomically using `O_CREAT|O_EXCL|O_NOFOLLOW`, `fchmod` on the open fd, file fsync and best-effort parent-directory fsync. Existing key files are opened `O_RDONLY|O_NOFOLLOW`, then ownership/mode/exact32-byte length are checked via `fstat` and bounded reads on that same descriptor.
+- Backup/key deployment can instead inject `STAYALIVE_SECRET_KEY` (32 bytes hex/base64/base64url) or `STAYALIVE_SECRET_KEY_FILE` (absolute path). Never commit or log these values.
+- Existing plaintext legacy fields are migrated transparently on next save.
+- If encrypted state exists but its key file/key material is missing, invalid length or has group/world permissions, opening fails closed with an explicit error instead of silently generating a new key or discarding trust links.
+- SQLite database and `-wal/-shm/-journal` sidecars reject symlinks/non-regular files, must be owned by current UID, are forced to owner-only mode `0600`, and parent directories reject symlink/non-directory/world-writable-nonsticky configurations. This applies to both plain paths and file-backed `file:` SQLite URIs (`file::memory:` remains in-memory); new database files are pre-created `0600` to avoid a permissive creation window.
+- Database backups must include the key sidecar (for example both `memory.db` and `memory.db.stayalive-key`) or inject matching external key material; copying only the DB intentionally renders payloads/private keys opaque and triggers fail-closed unlock behavior.
+
+### 4. Mailbox filesystem hardening
+- Mailbox root/node directories and every intermediate archive segment (`inbox/<nodeId>`, `processed/<nodeId>`, `quarantine/<nodeId>`) reject symlinks, must be owned by current user and are enforced mode `0700`.
+- Inbox entries are inspected with `lstat`, then opened with `O_NOFOLLOW|O_NONBLOCK`; `fstat` verifies the opened descriptor is a regular file and size <= `maxEnvelopeChars + 1024`. Reads are bounded on that same descriptor with growth detection.
+- Symlinks/FIFOs/non-regular entries are rejected without reading their targets or archiving them (symlinks/files removed, directories only removed if empty).
+- Security-relevant open/type/size/growth failures are typed separately from transient descriptor/permission/I/O errors; transient failures leave legitimate queued mail untouched for retry instead of deleting or quarantining it.
+- Oversized malicious entries are rejected and removed instead of being moved into quarantine (prevents disk-exhaustion amplification).
+- Only bounded regular corrupt envelopes are archived into quarantine; processed/quarantine retention is pruned once per sync batch instead of sorting archive directories per file.
+- Directory enumeration caps total raw entries scanned (`5000`, including ignored dotfiles/non-.sac entries) per sync call to avoid unbounded metadata allocation; remaining matching files drain across repeated bounded sync calls.
+
+### 5. Resource bounds and operational hardening
+- Tool input JSON schemas bound memory content (~200KB), keys/scopes/tags/queries, task items (<=500 items, <=4000 chars each), work-log fields and collection sizes.
+- Collab persisted messages remain bounded by count and aggregate character budget; identities/invites/links/accepted tasks are bounded.
+- Prepared-statement cache is capped at 256 entries per connection to stop dynamic SQL variants from retaining unbounded statements.
+- Memory search filters/scores candidates once before sorting instead of recomputing facades and substring counts for every comparator invocation.
+
+## Deployment recommendations and remaining threat boundary
+- Tool calls are model-invocable. For high-assurance deployments configure OpenCode host tool-permission rules so `collab_pair_create`, `collab_pair_authorize`, `collab_message_send`, revoke/task tools require interactive user approval; code cannot substitute for host UI permission prompts.
+- Local processes running under the same OS account can read both DB and key file or inspect process memory while unlocked. Use full-disk encryption/OS keychain isolation and separate OS users/profiles for mutually hostile tenants.
+- Current envelope scheme provides sender authentication and recipient-sealed confidentiality but not a full double ratchet/one-time-prekey forward secrecy protocol. If the live node identity private key and its database/key material are both compromised, historical stored messages can be decrypted. Rotate identities and revoke links after suspected host compromise.
+- Scope labels (`global`, `project:*`, `session:*`) are organization/search boundaries within a trusted profile database, not a multi-tenant security boundary. Use separate databases for hostile projects.
+- Automatic audit/skill curation is prompt-injection exposed by nature; review high-impact pinned/global/skill memories before granting unattended tool permissions.
+
+## Verification
+- Local and isolated-container typecheck + tests: `115 tests pass / 0 fail`, including new security tests for encrypted-at-rest identity/payloads, fail-closed missing/permissive key files, symlink/oversized mailbox rejection, implicit `auto.receive` denial, persisted expiration/cache rollback and SQLite symlink rejection.
+- Remote `security_full_r2`: isolated unit tests + multi-container SQLite stress + encrypted collab waves + real OpenCode runtime smoke, failures=0.
+- Remote `security_large_r1`: 33 containers / 64 encrypted directives / 960 checklist items + lifecycle restart cycles (66 executions), failures=0/violations=0; persistent encrypted identities unlock across fresh containers via owner-only key sidecars.

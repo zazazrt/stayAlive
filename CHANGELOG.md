@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.0.5 — 2027-01-01
+
+Deep structural optimization and security hardening release.
+
+### Security hardening
+- Added `src/storage-security.ts`: owner-only SQLite/key preparation, sidecar permission enforcement, symlink/non-regular rejection, secure private directories, bounded `O_NOFOLLOW|O_NONBLOCK` mailbox fd reader and AES-256-GCM field encryption for collaboration secrets.
+- Collaboration identity Ed25519/X25519 private keys and message payload text are encrypted at rest in SQLite under a random256-bit sidecar master key (`<db>.stayalive-key`0600) or injected `STAYALIVE_SECRET_KEY` / `STAYALIVE_SECRET_KEY_FILE`; legacy plaintext migrates on save; missing/invalid/permissive key files fail closed.
+- Mailbox hardening:0700 owned directories, symlink/special-entry rejection via `lstat`+`O_NOFOLLOW`, regular-file fd verification/size bound/growth detection, malicious oversized entries removed instead of archived, bounded directory scan, archive pruning once per sync batch instead of quadratic per-file sorts.
+- Envelope profile v2: full transcript-bound HKDF (including identity encryption keys/link/message/seq/sentAt/ephemeral key/nonce seed), HKDF-derived AES-GCM IV, zero-DH rejection, signed/AAD encryption profile binding; legacy envelope decryption retained.
+- `auto.receive` no longer defaults on when approval capability arrays are omitted; requires explicit capability listing.
+- Failed collab transactions invalidate in-memory state cache; expired incoming invites persist committed expired state before error; SQLite symlink database paths rejected.
+- Tool JSON schemas now bound memory content/key/tag/scope/query sizes and task item counts/lengths/work-log field sizes.
+- Search scoring computes facade/score once per candidate instead of twice per comparator call; prepared-statement cache capped at256 entries.
+
+### Validation
+- Local typecheck and118 tests pass (added security regression suite).
+- Remote `security_full_r2`: isolated unit tests + store/collab/runtime multi-container suite failures=0. Initial `security_full_r1` exposed intended policy change (4 oversize spam files removed instead of quarantined); verify updated accordingly.
+- Remote `security_large_r1`:33 initial containers+66 lifecycle restart executions,64 encrypted directives,960 items, failures=0/violations=0; encrypted identities survive container restart via0600 key sidecars.
+
 ## v0.0.4 — 2027-01-01
 
 Ultra-scale complex development simulation + anthropomorphic survival lifecycle validation release.

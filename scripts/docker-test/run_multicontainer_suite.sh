@@ -60,7 +60,7 @@ echo "[suite] run_id=$RUN_ID base=$BASE image=$IMAGE mode=$MODE owner=$OWNER"
 echo "[suite] data=$DATA results=$RESULTS"
 
 if [ "$MODE" = "full" ] || [ "$MODE" = "unit" ]; then
-  echo "[task:unit-isolated-container] typecheck + 106 tests"
+  echo "[task:unit-isolated-container] typecheck + full node test suite"
   UNIT_START=$(date +%s%3N)
   run_container unit-test 4g 4 \
     sh -eu -c 'cd /workspace/stayAlive && node node_modules/typescript/bin/tsc --noEmit && node --experimental-strip-types --test test/*.test.ts' \

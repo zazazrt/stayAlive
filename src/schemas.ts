@@ -21,17 +21,17 @@ const kindSchema: JsonSchema = {
 }
 
 const extraFields = (): Record<string, JsonSchema> => ({
-  title: { anyOf: [{ type: "string" }, { type: "null" }], description: "Optional short human title (used by requirements, skills, goals, task lists)." },
+  title: { anyOf: [{ type: "string", maxLength: 1000 }, { type: "null" }], description: "Optional short human title (used by requirements, skills, goals, task lists)." },
   status: {
     anyOf: [{ type: "string" }, { type: "null" }],
     description:
       "Kind-specific status: requirement active|in_progress|fulfilled|superseded|cancelled; task list active|paused|completed|archived|cancelled; goal active|paused|completed|cancelled.",
   },
-  category: { anyOf: [{ type: "string" }, { type: "null" }], description: "Optional category label for preferences/key memories." },
-  description: { anyOf: [{ type: "string" }, { type: "null" }], description: "Optional longer description; required-ish for skills." },
-  goal: { anyOf: [{ type: "string" }, { type: "null" }], description: "Task list goal/objective." },
-  topic: { anyOf: [{ type: "string" }, { type: "null" }], description: "Optional topic label for important_info." },
-  trigger: { anyOf: [{ type: "string" }, { type: "null" }], description: "When a skill should be invoked." },
+  category: { anyOf: [{ type: "string", maxLength: 200 }, { type: "null" }], description: "Optional category label for preferences/key memories." },
+  description: { anyOf: [{ type: "string", maxLength: 20000 }, { type: "null" }], description: "Optional longer description; required-ish for skills." },
+  goal: { anyOf: [{ type: "string", maxLength: 4000 }, { type: "null" }], description: "Task list goal/objective." },
+  topic: { anyOf: [{ type: "string", maxLength: 200 }, { type: "null" }], description: "Optional topic label for important_info." },
+  trigger: { anyOf: [{ type: "string", maxLength: 500 }, { type: "null" }], description: "When a skill should be invoked." },
 })
 
 export const MemorySaveInput: JsonSchema = {
@@ -42,22 +42,25 @@ export const MemorySaveInput: JsonSchema = {
     content: {
       type: "string",
       minLength: 1,
+      maxLength: 200000,
       description:
         "The memory text. Write it self-contained: future sessions cannot see this conversation, so include names, paths, commands and reasons needed to act on it.",
     },
     key: {
-      anyOf: [{ type: "string" }, { type: "null" }],
+      anyOf: [{ type: "string", maxLength: 512 }, { type: "null" }],
       description:
         "Stable unique identifier for updating instead of duplicating (for example 'user/prefers-chinese', 'project/build-cmd'). Passing an existing key replaces that memory.",
     },
     kind: kindSchema,
     tags: {
       type: "array",
-      items: { type: "string" },
+      maxItems: 64,
+      items: { type: "string", maxLength: 64 },
       description: "Lowercase keywords for lookup, such as 'testing', 'style', 'deploy'.",
     },
     scope: {
       type: "string",
+      maxLength: 512,
       description:
         "Where the memory applies: 'global' (all projects), 'project' or 'project:<name>' (current project), or 'session' or 'session:<sessionID>' (current session only). General memories default to the current project scope; use 'global' for cross-project knowledge.",
     },
@@ -81,11 +84,12 @@ export const MemoryListInput: JsonSchema = {
   properties: {
     query: {
       type: "string",
+      maxLength: 512,
       description: "Case-insensitive substring search over content, key and tags.",
     },
     kind: kindSchema,
-    tag: { type: "string", description: "Only memories carrying this tag." },
-    scope: { type: "string", description: "Only memories with exactly this scope." },
+    tag: { type: "string", maxLength: 128, description: "Only memories carrying this tag." },
+    scope: { type: "string", maxLength: 512, description: "Only memories with exactly this scope." },
     pinned: { type: "boolean", description: "Only pinned or only unpinned memories." },
     include_content: {
       type: "boolean",
@@ -108,13 +112,13 @@ export const MemoryUpdateInput: JsonSchema = {
   properties: {
     id: { type: "integer", minimum: 1 },
     key: {
-      anyOf: [{ type: "string" }, { type: "null" }],
+      anyOf: [{ type: "string", maxLength: 512 }, { type: "null" }],
       description: "New stable key; pass null to remove the key.",
     },
-    content: { type: "string", minLength: 1 },
+    content: { type: "string", minLength: 1, maxLength: 200000 },
     kind: kindSchema,
-    tags: { type: "array", items: { type: "string" }, description: "Replaces the existing tag list." },
-    scope: { type: "string" },
+    tags: { type: "array", maxItems: 64, items: { type: "string", maxLength: 64 }, description: "Replaces the existing tag list." },
+    scope: { type: "string", maxLength: 512 },
     importance: { type: "integer", minimum: 1, maximum: 5 },
     pinned: { type: "boolean" },
     touch: { type: "boolean", description: "Also mark the memory as read when updating." },
@@ -127,7 +131,7 @@ export const MemoryDeleteInput: JsonSchema = {
   additionalProperties: false,
   properties: {
     id: { type: "integer", minimum: 1 },
-    key: { type: "string" },
+    key: { type: "string", maxLength: 512 },
   },
 }
 
@@ -136,14 +140,15 @@ export const MemoryReadInput: JsonSchema = {
   additionalProperties: false,
   properties: {
     id: { type: "integer", minimum: 1 },
-    key: { type: "string" },
+    key: { type: "string", maxLength: 512 },
     query: {
       type: "string",
+      maxLength: 512,
       description:
         "When no id/key is given, return memories matching this text query (same as memory_list with query).",
     },
     kind: kindSchema,
-    scope: { type: "string" },
+    scope: { type: "string", maxLength: 512 },
     limit: { type: "integer", minimum: 1, maximum: 100 },
   },
 }
@@ -165,7 +170,7 @@ const taskItemSchema: JsonSchema = {
   additionalProperties: false,
   required: ["text"],
   properties: {
-    text: { type: "string", minLength: 1, description: "Task item description." },
+    text: { type: "string", minLength: 1, maxLength: 4000, description: "Task item description." },
     status: taskStatusSchema,
   },
 }
@@ -181,6 +186,7 @@ export const TaskListInput: JsonSchema = {
     },
     scope: {
       type: "string",
+      maxLength: 512,
       description:
         "Only task memories with exactly this scope. Without it, includes global, current project and current session task lists.",
     },
@@ -198,19 +204,20 @@ export const TaskSetInput: JsonSchema = {
   properties: {
     items: {
       type: "array",
+      maxItems: 500,
       items: taskItemSchema,
       description: "Complete ordered task list for this memory; replaces existing items.",
     },
     title: {
-      anyOf: [{ type: "string" }, { type: "null" }],
+      anyOf: [{ type: "string", maxLength: 1000 }, { type: "null" }],
       description: "Human title of the task list stored in task_lists.title.",
     },
     goal: {
-      anyOf: [{ type: "string" }, { type: "null" }],
+      anyOf: [{ type: "string", maxLength: 4000 }, { type: "null" }],
       description: "Goal/objective this task checklist serves.",
     },
     description: {
-      anyOf: [{ type: "string" }, { type: "null" }],
+      anyOf: [{ type: "string", maxLength: 20000 }, { type: "null" }],
       description: "Optional longer description of the task list.",
     },
     memory_id: {
@@ -220,11 +227,13 @@ export const TaskSetInput: JsonSchema = {
     },
     key: {
       type: "string",
+      maxLength: 512,
       description:
         "Stable task-list key (for example 'task/release-v2'). When neither memory_id nor key exists, creates a new task memory under this key.",
     },
     scope: {
       type: "string",
+      maxLength: 512,
       description:
         "Scope for a newly created list: 'global', 'project', or 'session'. Defaults to 'session:<current session>' when omitted for tasks.",
     },
@@ -243,29 +252,32 @@ export const TaskAddInput: JsonSchema = {
   properties: {
     items: {
       type: "array",
+      maxItems: 500,
       items: taskItemSchema,
       description: "Items to append to an existing task list.",
     },
     title: {
-      anyOf: [{ type: "string" }, { type: "null" }],
+      anyOf: [{ type: "string", maxLength: 1000 }, { type: "null" }],
       description: "Human title of the task list when creating/updating.",
     },
     goal: {
-      anyOf: [{ type: "string" }, { type: "null" }],
+      anyOf: [{ type: "string", maxLength: 4000 }, { type: "null" }],
       description: "Goal/objective this task checklist serves when creating/updating.",
     },
     description: {
-      anyOf: [{ type: "string" }, { type: "null" }],
+      anyOf: [{ type: "string", maxLength: 20000 }, { type: "null" }],
       description: "Optional longer description when creating/updating.",
     },
     memory_id: { type: "integer", minimum: 1, description: "Task memory id to append to." },
     key: {
       type: "string",
+      maxLength: 512,
       description:
         "Task memory key to append to; creates a new task memory when no memory with this key exists.",
     },
     scope: {
       type: "string",
+      maxLength: 512,
       description:
         "Scope used when creating a new task memory ('global', 'project', or 'session'). Defaults to current session scope.",
     },
@@ -286,7 +298,7 @@ export const TaskUpdateInput: JsonSchema = {
       description: "Zero-based item index as shown by task_list.",
     },
     status: taskStatusSchema,
-    text: { type: "string", minLength: 1, description: "Replacement item text." },
+    text: { type: "string", minLength: 1, maxLength: 4000, description: "Replacement item text." },
   },
 }
 
@@ -313,11 +325,11 @@ export const WorkLogAddInput: JsonSchema = {
   required: ["kind", "summary"],
   properties: {
     kind: journalKindSchema,
-    summary: { type: "string", minLength: 1, description: "Short human-readable summary of what happened or what was learned." },
-    details: { type: "string", description: "Optional longer details: commands tried, outputs, reasoning, files touched." },
-    next_step: { type: "string", description: "Optional concrete next step or handoff instruction for the next work cycle." },
-    evidence: { type: "string", description: "Optional verifiable evidence such as test output, command exit status, file path or commit hash." },
-    tags: { type: "array", items: { type: "string" }, description: "Optional lowercase keywords." },
+    summary: { type: "string", minLength: 1, maxLength: 4000, description: "Short human-readable summary of what happened or what was learned." },
+    details: { type: "string", maxLength: 64000, description: "Optional longer details: commands tried, outputs, reasoning, files touched." },
+    next_step: { type: "string", maxLength: 4000, description: "Optional concrete next step or handoff instruction for the next work cycle." },
+    evidence: { type: "string", maxLength: 16000, description: "Optional verifiable evidence such as test output, command exit status, file path or commit hash." },
+    tags: { type: "array", maxItems: 32, items: { type: "string", maxLength: 64 }, description: "Optional lowercase keywords." },
     goal_id: { type: "integer", minimum: 1, description: "Optional related goal memory id." },
     task_id: { type: "integer", minimum: 1, description: "Optional related task list memory id." },
   },
@@ -350,7 +362,7 @@ export const WorkLogListInput: JsonSchema = {
     kind: journalQueryKindSchema,
     limit: { type: "integer", minimum: 1, maximum: 200, description: "Maximum entries to return. Defaults to 20." },
     since_ms: { type: "integer", minimum: 0, description: "Only entries created at or after this epoch millisecond timestamp." },
-    query: { type: "string", description: "Case-insensitive substring search across summary, details, evidence and next_step." },
+    query: { type: "string", maxLength: 512, description: "Case-insensitive substring search across summary, details, evidence and next_step." },
     goal_id: { type: "integer", minimum: 1, description: "Only entries linked to this goal memory id." },
     task_id: { type: "integer", minimum: 1, description: "Only entries linked to this task-list memory id." },
   },
@@ -639,7 +651,7 @@ export const CollabTaskAssignInput: JsonSchema = {
         additionalProperties: false,
         required: ["text"],
         properties: {
-          text: { type: "string", minLength: 1 },
+          text: { type: "string", minLength: 1, maxLength: 4000 },
           status: { type: "string", enum: ["pending", "in_progress", "completed", "cancelled"] },
         },
       },

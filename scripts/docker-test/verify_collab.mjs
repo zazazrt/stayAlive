@@ -46,7 +46,9 @@ check(processedIds.every((id) => senderIdSet.has(id)), "processed IDs mismatch s
 check(JSON.stringify(processedSeqSorted) === JSON.stringify(expectedSeq), "processed seq not contiguous")
 check(deliveredIds.length === totalMessages && new Set(deliveredIds).size === totalMessages, `delivered unique ${new Set(deliveredIds).size}/${totalMessages}`)
 check(deliveredIds.every((id) => senderIdSet.has(id)), "delivered IDs mismatch sender IDs")
-const spamCount = Number(setup.spamInvalid ?? 0) + Number(setup.spamOversize ?? 0)
+const spamInvalidCount = Number(setup.spamInvalid ?? 0)
+const spamOversizeCount = Number(setup.spamOversize ?? 0)
+const spamCount = spamInvalidCount + spamOversizeCount
 check(receiver.rejectedCount >= spamCount, `rejected spam ${receiver.rejectedCount}/${spamCount}`)
 check(receiver.rejectedCount === spamCount, `unexpected valid rejection count ${receiver.rejectedCount}/${spamCount}`)
 const processedDir = path.join(setup.mailboxDir, "processed", setup.nodeIdB)
@@ -59,7 +61,13 @@ if (processedFiles.length > 0) {
 }
 const quarantineDir = path.join(setup.mailboxDir, "quarantine", setup.nodeIdB)
 const quarantineFiles = fs.existsSync(quarantineDir) ? fs.readdirSync(quarantineDir).length : 0
-check(quarantineFiles === spamCount, `quarantine count ${quarantineFiles}/${spamCount}`)
+// Oversized malicious files are removed at ingestion rather than archived to avoid disk-exhaustion amplification.
+check(quarantineFiles === spamInvalidCount, `quarantine count ${quarantineFiles}/${spamInvalidCount}`)
+const inboxDirRemaining = path.join(setup.mailboxDir, "inbox", setup.nodeIdB)
+const oversizeStillPresent = fs.existsSync(inboxDirRemaining)
+  ? fs.readdirSync(inboxDirRemaining).filter((name) => name.includes("oversize-spam")).length
+  : 0
+check(spamOversizeCount === 0 || oversizeStillPresent === 0, `oversized spam removed count remaining=${oversizeStillPresent}`)
 const inboxDir = path.join(setup.mailboxDir, "inbox", setup.nodeIdB)
 const inboxRemaining = fs.existsSync(inboxDir) ? fs.readdirSync(inboxDir).filter((name) => name.endsWith(".sac")).length : -1
 check(inboxRemaining === 0 || inboxRemaining === 1, `inbox remaining ${inboxRemaining}`)
