@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.0.3 — 2027-01-01
+
+Performance and cluster-validation patch.
+
+### Optimization
+- Incremental SQLite `task_items` persistence: checklist updates now diff by position and only UPDATE/INSERT/DELETE changed rows instead of deleting/reinserting every item on every content update. Preserves unchanged row ids and `created_at`, eliminates O(items²) write amplification during long-running autonomous per-item checklist execution.
+- Added regression test verifying stable `task_items` row ids/created_at across in-progress/completed updates and correct positional shift/delete behavior.
+
+### Cluster / scale validation
+- Added `scripts/docker-test/run_cluster_matrix.sh`: launches multiple independent encrypted clusters simultaneously with isolated DB/mailbox/container prefixes.
+- `cluster_matrix_r1`: alpha/beta/gamma clusters concurrently totaling68 containers,142 encrypted directives and2,370 completed checklist items; all exits0/failures0/violations0 in~178s.
+- `intensity_r6_optimized1`: 31 containers,150 directives,6,000 items, zero failures/violations — validates incremental task-item persistence at density limit.
+- Additional intensity rounds: `intensity_r5`61 containers/2,880 items; `intensity_full_round3`13,284 SQLite actions+1,100 encrypted messages exactly-once+3 real OpenCode cycles; concurrent mixed round4 both workloads exit0.
+- Local tests: `npm run typecheck` and107 tests pass.
+
 ## v0.0.2 — 2026-12-31
 
 Patch release focused on Node 22/container reliability plus multi-container test automation.

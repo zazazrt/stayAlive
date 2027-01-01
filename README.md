@@ -42,14 +42,14 @@ Or remove the local `./` entry and install from Git:
 opencode plugin add 'git+https://github.com/zazazrt/stayAlive.git'
 ```
 
-### Offline install (v0.0.2 release)
+### Offline install (v0.0.3 release)
 
 Download the offline archive from the GitHub Release assets, extract and run the installer — no network/npm install is required at runtime:
 
 ```sh
-tar -xzf stayAlive-v0.0.2-offline.tar.gz
-cd stayAlive-v0.0.2-offline
-./install-offline.sh "$HOME/.local/share/opencode/stayAlive-v0.0.2"
+tar -xzf stayAlive-v0.0.3-offline.tar.gz
+cd stayAlive-v0.0.3-offline
+./install-offline.sh "$HOME/.local/share/opencode/stayAlive-v0.0.3"
 ```
 
 Then point `plugins` at the absolute installed directory in `opencode.jsonc`:
@@ -59,7 +59,7 @@ Then point `plugins` at the absolute installed directory in `opencode.jsonc`:
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "/ABS/PATH/.local/share/opencode/stayAlive-v0.0.2",
+      "package": "/ABS/PATH/.local/share/opencode/stayAlive-v0.0.3",
       "options": {}
     }
   ]
@@ -297,7 +297,7 @@ All tables share a globally unique numeric id allocated from `memory_index(id, k
 
 Indexes exist on scope/pinned columns, task list status, task item ordering and read sessions. Opening an older database with the v1 generic `memories` table automatically migrates rows into the matching human tables (preserving ids, keys, tags, task checklist items and reads) and drops the legacy table.
 
-SQLite access uses Node's built-in `node:sqlite` (`DatabaseSync`), with `better-sqlite3` as a fallback if installed. WAL mode uses `synchronous=NORMAL`, short native `busy_timeout=50ms` plus jittered `BEGIN IMMEDIATE` retry up to a 10s deadline, memory temp store and bounded page cache; connection-setup PRAGMAs also retry transient lock contention so multiple containers can open a shared DB concurrently. Existing up-to-date databases skip schema DDL/write locks on open. Multi-statement memory/task/journal/worker/collab mutations run under re-entrant `BEGIN IMMEDIATE` transactions so concurrent agent sessions/processes sharing one DB cannot lose updates or create duplicate keys; collab state cache invalidates by raw SQLite metadata and cryptographic/mailbox I/O happens outside short write locks. Task-list reads batch-hydrate all checklist items with one child query rather than one query per task list row; worker idle processing reuses pre-audit scans when no generation decision changed state.
+SQLite access uses Node's built-in `node:sqlite` (`DatabaseSync`), with `better-sqlite3` as a fallback if installed. WAL mode uses `synchronous=NORMAL`, short native `busy_timeout=50ms` plus jittered `BEGIN IMMEDIATE` retry up to a 10s deadline, memory temp store and bounded page cache; connection-setup PRAGMAs also retry transient lock contention so multiple containers can open a shared DB concurrently. Existing up-to-date databases skip schema DDL/write locks on open. Multi-statement memory/task/journal/worker/collab mutations run under re-entrant `BEGIN IMMEDIATE` transactions so concurrent agent sessions/processes sharing one DB cannot lose updates or create duplicate keys; collab state cache invalidates by raw SQLite metadata and cryptographic/mailbox I/O happens outside short write locks. Task-list reads batch-hydrate all checklist items with one child query rather than one query per task list row; `saveTaskItems` diffs rows by position (insert/update/delete only changed checklist rows) preserving stable task-item ids and `created_at`, avoiding delete-all/reinsert-all write amplification during per-item agent execution. Worker idle processing reuses pre-audit scans when no generation decision changed state.
 
 ## Development
 
@@ -321,6 +321,8 @@ Four parameterized Aurora autonomous hierarchy regressions completed with zero f
 | `large_system_r2` | 10×4×12×20 | 51 | 120 | 2,400 | 1,142 | 240 / 4,800 | 490 | 142.7s |
 | `large_system_r3` | 12×3×9×25 | 49 | 108 | 2,700 | 1,082 | 216 / 5,400 | 444 | 149.3s |
 | `large_system_r4` | 6×2×8×50 | 19 | 48 | 2,400 | 446 | 96 / 4,800 | 198 | 61.0s |
+
+Additional high-intensity/cluster regressions also pass with zero failures/violations: `intensity_r5` 61 containers/2,880 items; `intensity_r6` 31 containers/6,000 items; optimized incremental task-item run `intensity_r6_optimized1` 31 containers/6,000 items zero violations; enlarged mixed suite `intensity_full_round3` store13,284 actions +1,100 encrypted messages +3 real OpenCode cycles; concurrent mixed `intensity_concurrent_round4`; cluster matrix `cluster_matrix_r1` three independent encrypted clusters simultaneously totaling68 containers/142 directives/2,370 items. See [`scripts/docker-test/README.md`](scripts/docker-test/README.md).
 
 Source layout:
 

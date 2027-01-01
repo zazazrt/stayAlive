@@ -90,6 +90,17 @@ echo '<SUDO_PASS>' | sudo -S env DOMAINS=8 WORKERS=3 DIRECTIVES=10 ITEMS=20 \
 所有高强度轮次：SQLite integrity_check=ok、duplicate keys=0、mailbox quarantine只在注入spam测试中按预期出现、真实OpenCode runtime cycle零violation；`intensity_r6` worker累计完成6000 checklist items且root state保持约811KB有界。
 运行脚本：`scripts/run_large_system_simulation.sh`、`scripts/run_multicontainer_suite.sh`、`scripts/run_intensity_concurrent.sh`。
 
+### v0.0.3 task_items增量差量更新 + 集群矩阵验证（2027-01-01）
+
+- SQLite `saveTaskItems` 改为按 position 差量 INSERT/UPDATE/DELETE，不再每次任务内容变更 DELETE全部再INSERT全部；每个checklist更新只触碰变更行，保留未变更 task_items row id 与 created_at，降低大型任务清单 O(items²) 写放大。
+- `intensity_r6_optimized1`（10 domains×2 workers×15 directives×40 items；6000 items）：31 containers，failures=0/violations=[]，131.3s；稳定行身份与SQLite完整性通过。
+- `cluster_matrix_r1`：3套独立加密集群同时运行，容器前缀/DB/mailbox完全隔离：
+  - alpha 8 domains×3 workers×8 directives×15 items：33 containers /64 directives /960 items，177.7s；
+  - beta 6×2×8×20：19 containers /48 directives /960 items，175.2s；
+  - gamma 5×2×6×15：16 containers /30 directives /450 items，175.0s；
+  - 合计 **68个容器并发**，142 directives，2370 items；three cluster exits全部0；总耗时约178s；0 failures /0 violations / all integrity ok。
+- 集群矩阵脚本：`scripts/run_cluster_matrix.sh`。
+
 ## 已验证基线（remote_full_r3 / runtime_r2）
 
 - `remote_full_r3`: unit container pass 106 tests；24 store 容器任务（8 agents ×3 waves×45 rounds）11,376 actions，0 errors，505 records，0 duplicate key，SQLite integrity ok；collab 2 waves共560条加密消息 exactly-once delivered，每wave24恶意spam全部 quarantine；failures=0。

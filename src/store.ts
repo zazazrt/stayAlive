@@ -1490,22 +1490,66 @@ export class MemoryStore {
   }
 
   private saveTaskItems(db: SqliteDatabase, listId: number, items: readonly TaskRowItem[], createdAt: number): void {
-    this.execute(db, "DELETE FROM task_items WHERE list_id = ?", listId)
+    // Diff by position instead of delete-all/reinsert-all. Agent checklist execution changes one item per update;
+    // keeping row identities/idle rows avoids O(items^2) task_item writes on large checklists and preserves created_at.
+    const existing = this.queryAll(
+      db,
+      "SELECT position, title, status, notes, created_at, completed_at FROM task_items WHERE list_id = ? ORDER BY position",
+      listId,
+    )
     const now = Date.now()
-    items.forEach((item, position) => {
-      this.execute(
-        db,
-        "INSERT INTO task_items(list_id, position, title, status, notes, created_at, updated_at, completed_at) VALUES(?,?,?,?,?,?,?,?)",
-        listId,
-        position,
-        item.title,
-        item.status,
-        item.notes,
-        createdAt || now,
-        now,
-        item.status === "completed" ? now : null,
-      )
-    })
+    for (let position = 0; position < items.length; position++) {
+      const item = items[position]
+      const current = existing[position]
+      if (!current) {
+        this.execute(
+          db,
+          "INSERT INTO task_items(list_id, position, title, status, notes, created_at, updated_at, completed_at) VALUES(?,?,?,?,?,?,?,?)",
+          listId,
+          position,
+          item.title,
+          item.status,
+          item.notes,
+          createdAt || now,
+          now,
+          item.status === "completed" ? now : null,
+        )
+        continue
+      }
+      const currentStatus = String(current.status ?? "pending")
+      const currentNotes = current.notes === undefined ? null : current.notes
+      const currentCompletedAt =
+        current.completed_at === undefined || current.completed_at === null ? null : Number(current.completed_at)
+      const desiredCompletedAt =
+        item.status === "completed"
+          ? currentStatus === "completed"
+            ? currentCompletedAt ?? now
+            : now
+          : null
+      if (
+        String(current.title ?? "") !== item.title ||
+        currentStatus !== item.status ||
+        currentNotes !== item.notes ||
+        currentCompletedAt !== desiredCompletedAt ||
+        Number(current.position ?? position) !== position
+      ) {
+        this.execute(
+          db,
+          "UPDATE task_items SET position = ?, title = ?, status = ?, notes = ?, updated_at = ?, completed_at = ? WHERE list_id = ? AND position = ?",
+          position,
+          item.title,
+          item.status,
+          item.notes,
+          now,
+          desiredCompletedAt,
+          listId,
+          Number(current.position ?? position),
+        )
+      }
+    }
+    if (existing.length > items.length) {
+      this.execute(db, "DELETE FROM task_items WHERE list_id = ? AND position >= ?", listId, items.length)
+    }
   }
 
   private fullFromDefaults(input: MemoryInput, kind: MemoryKind): FullRecord {

@@ -634,3 +634,45 @@ test("work journal prunes per project scope and worker state updates retain fiel
   assert.equal(store.listWorkerStates("active", 10).length, 1)
   store.close()
 })
+
+test("task checklist updates diff rows in place instead of deleting/reinserting unchanged items", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const dir = mkdtempSync(join(tmpdir(), "stayalive-task-item-diff-"))
+  const dbPath = join(dir, "tasks.db")
+  const store = new MemoryStore(dbPath)
+  try {
+    const task = store.upsert({
+      key: "task/diff-test",
+      kind: "task",
+      title: "Diff task",
+      content: "- [ ] Alpha\n- [ ] Beta\n- [ ] Gamma",
+      scope: "global",
+    })
+    const raw = new DatabaseSync(dbPath)
+    try {
+      const before = raw.prepare("SELECT id, position, title, status, created_at FROM task_items WHERE list_id = ? ORDER BY position").all(task.id)
+      assert.equal(before.length, 3)
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      store.update(task.id, { content: "- [/] Alpha\n- [ ] Beta\n- [ ] Gamma" })
+      store.update(task.id, { content: "- [ ] Alpha\n- [x] Beta\n- [ ] Gamma" })
+      const after = raw.prepare("SELECT id, position, title, status, created_at, completed_at FROM task_items WHERE list_id = ? ORDER BY position").all(task.id)
+      assert.deepEqual(after.map((row) => row.id), before.map((row) => row.id), "unchanged checklist rows keep stable ids")
+      assert.equal(after[0].title, "Alpha")
+      assert.equal(after[1].status, "completed")
+      assert.notEqual(after[1].completed_at, null)
+      assert.deepEqual(after.map((row) => row.created_at), before.map((row) => row.created_at))
+      store.update(task.id, { content: "- [x] Beta\n- [ ] Gamma" })
+      const shifted = raw.prepare("SELECT id, position, title FROM task_items WHERE list_id = ? ORDER BY position").all(task.id)
+      assert.equal(shifted.length, 2)
+      assert.deepEqual(shifted.map((row) => row.title), ["Beta", "Gamma"])
+      assert.deepEqual(shifted.map((row) => row.position), [0, 1])
+    } finally {
+      raw.close()
+    }
+  } finally {
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
