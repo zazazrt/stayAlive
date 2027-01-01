@@ -78,6 +78,18 @@ echo '<SUDO_PASS>' | sudo -S env DOMAINS=8 WORKERS=3 DIRECTIVES=10 ITEMS=20 \
 
 全部 run：root goals全部completed；worker reports=directives×2；manager/worker task项全部completed；SQLite integrity_check=ok；duplicate keys=0；mailbox quarantine=0。
 
+### 高强度多轮压测基线（2027-01-01）
+
+| run | profile | scale highlights | wall time | failures / violations |
+|---|---|---|---:|---|
+| intensity_r5_round1 | extreme horizontal | 12 domains×4 workers×12 directives×20 items；61 containers；144 directives；2880 items；588 encrypted mailbox files；1370 memory records | 180.1s | 0 / 0 |
+| intensity_r6_round2 | extreme item density | 10×2×15×40；31 containers；150 directives；6000 items；12000 manager+worker item rows；610 encrypted mailbox files | 128.2s | 0 / 0 |
+| intensity_full_round3 | enlarged mixed suite | unit106 tests；store12 agents×4 waves×35 rounds(48 containers,13284 actions)；collab3 waves×10 agents=1100 encrypted messages exactly-once +72 spam quarantine；runtime3 real OpenCode cycles | 230s(suite total) | 0 / 0 |
+| intensity_concurrent_round4 | concurrent mixed pressure | simultaneously large simulation33 containers(80 directives/1600 items) + full suite store16 containers/collab2 waves/runtime2 cycles；both processes exit0 | 211s | 0 / 0 |
+
+所有高强度轮次：SQLite integrity_check=ok、duplicate keys=0、mailbox quarantine只在注入spam测试中按预期出现、真实OpenCode runtime cycle零violation；`intensity_r6` worker累计完成6000 checklist items且root state保持约811KB有界。
+运行脚本：`scripts/run_large_system_simulation.sh`、`scripts/run_multicontainer_suite.sh`、`scripts/run_intensity_concurrent.sh`。
+
 ## 已验证基线（remote_full_r3 / runtime_r2）
 
 - `remote_full_r3`: unit container pass 106 tests；24 store 容器任务（8 agents ×3 waves×45 rounds）11,376 actions，0 errors，505 records，0 duplicate key，SQLite integrity ok；collab 2 waves共560条加密消息 exactly-once delivered，每wave24恶意spam全部 quarantine；failures=0。
