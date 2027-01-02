@@ -16,6 +16,7 @@ import { existsSync, lstatSync, opendirSync, readdirSync, renameSync, rmSync, wr
 import { hostname } from "node:os"
 import path from "node:path"
 import type { CollabMessageStorageChanges, CollabMessageStorageRow } from "./store.ts"
+import { summarizeCollabThreads, type CollabThreadDigestResult } from "./collab-summary.ts"
 import {
   AtRestSecrets,
   ensurePrivateDirectory,
@@ -2393,6 +2394,19 @@ export class CollabService {
       .sort((a, b) => b.message.sentAt - a.message.sentAt || b.insertionIndex - a.insertionIndex)
       .slice(0, limit)
       .map(({ message }) => this.messageView(message, Boolean(filter.includePayload)))
+  }
+
+  threadDigests(options: {
+    readonly linkId?: string
+    readonly threadId?: string
+    readonly limit?: number
+  } = {}): CollabThreadDigestResult {
+    const state = this.loadState()
+    this.pruneState(state)
+    return summarizeCollabThreads(
+      state.messages.map((message) => this.messageView(message, false)),
+      options,
+    )
   }
 
   hasAutoReceiveLinks(): boolean {

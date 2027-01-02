@@ -153,6 +153,7 @@ test("plugin registers tools, command and injects memories into context", async 
       "collab_message_send",
       "collab_message_reply",
       "collab_messages_list",
+      "collab_thread_summary",
       "collab_inbox_sync",
       "collab_message_get",
       "collab_task_assign",
@@ -189,6 +190,11 @@ test("plugin registers tools, command and injects memories into context", async 
 
   const stats = await h.tool("memory_stats").execute({}, { sessionID: "ses_test" })
   assert.match(String(stats.content), /total: 2/)
+
+  const digestTool = await h.tool("collab_thread_summary").execute({ limit: 5 }, { sessionID: "ses_test" })
+  assert.match(String(digestTool.content), /No matching collaboration conversation threads/)
+  assert.equal(digestTool.metadata?.totalThreads, 0)
+  assert.equal(digestTool.metadata?.latestThreadId, null)
 
   const contextEvent: any = {
     sessionID: "ses_test",

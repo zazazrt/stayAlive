@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.0.8 — 2027-01-01
+
+Structural modularization and human-like collaboration oversight feature release.
+
+### Added
+- New pure module `src/collab-summary.ts`: deterministic conversation-thread digest grouped by explicit threadId or resolved reply_to chain root (cycle/missing-parent safe).
+- New read-only tool `collab_thread_summary`: per-link/thread inbound/outbound/reply/task-assign/task-report/pending counts, status/type counts, first/latest timestamps, latest message direction/type/status/preview and `needsReply` state; supports link_id/thread_id/limit filters, newest activity first.
+- Tool summary returns metadata totalThreads/matchedMessages/returned/latestThreadId; no mailbox reads, sends, decrypt-envelope ingestion or automatic interaction side effects.
+- Service API `CollabService.threadDigests()` delegates to the pure module to keep `collab.ts` from accumulating more presentation/aggregation logic.
+
+### Validation
+- Local `npm run typecheck` +124 tests pass; new pure-module/service/plugin-tool invocation tests cover grouping/filtering/sorting/counts/needsReply/reply-chain cycles.
+- Remote `summary_full_r1`: isolated124 tests(123 pass/1 skip)+SQLite/collab/runtime container suite failures=0,resultFiles89.
+
 ## v0.0.7 — 2027-01-01
 
 Deep collaboration-message storage/runtime normalization release.

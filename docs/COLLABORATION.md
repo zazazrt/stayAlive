@@ -144,6 +144,9 @@ collab_pair_complete(response_token) ◄──────── user copies res
 6. Manager `collab_task_assign` → child idle synthetic prompt → agent显式 `collab_task_accept` 注册 acceptedTask(messageId/linkId/taskKey/taskMemoryId/title) → 本地 task checklist 被 stayAlive autonomous worker正常接管执行；continuation reminder识别 `task/collab/*` 提醒 agent 用 `collab_task_report(task_id/key)`主动汇报。
 7. `collab_task_report` 从本地 checklist parseTaskContent派生 pending/in_progress/completed/cancelled counts、progress_percent、items_summary<=30；显式调用才发送 `task_report`；要求本地 link active且 child role/canCall task.report；payload replyTo/threadId=原 directive messageId；manager可通过自动 relay或显式 sync/get/列表接收进度与完成报告。
 
+### 5.4 会话线程摘要
+`collab_thread_summary` 为人类式协作与管理监督提供只读总览：把显式thread或reply_to链归并成线程，返回 inbound/outbound/reply/task_assign/task_report/pending计数、最新方向/类型/状态/preview、peerNodeId以及`needsReply`（最新inbound尚未processed/rejected）；支持`link_id`、`thread_id`、`limit`筛选并按最近活动排序。实现位于独立纯模块`src/collab-summary.ts`，无文件/网络副作用，不自动回复或执行消息。
+
 ## 6. 工具清单
 
 | tool | 作用 |
@@ -157,6 +160,7 @@ collab_pair_complete(response_token) ◄──────── user copies res
 | `collab_message_send` | active link + capability 检查后加密签名发送（mailbox 或 token）；可选 thread_id/reply_to |
 | `collab_message_reply` | 对话回复 inbound message；自动继承并验证 thread/reply_to；需对应 capability |
 | `collab_messages_list` | 按 link/thread/direction/type/status 查看本地双向对话历史；可选解密 payload |
+| `collab_thread_summary` | 只读对话摘要：按显式 thread/reply链根聚合link/peer/count/task/pending/latest状态/preview/needsReply；支持link/thread/limit筛选，按最新活动排序；不读mailbox、不发送、不触发自动交互 |
 | `collab_inbox_sync` | 显式扫描 mailbox 或导入 envelope token；解密验签入队 pending；quarantine bad files；auto.receive idle时受限自动触发 |
 | `collab_message_get` | 读取 payload；可标记 read/processed/rejected；不自动回复/执行 |
 | `collab_task_assign` | management parent 下发加密 task_assign |

@@ -42,14 +42,14 @@ Or remove the local `./` entry and install from Git:
 opencode plugin add 'git+https://github.com/zazazrt/stayAlive.git'
 ```
 
-### Offline install (v0.0.7 release)
+### Offline install (v0.0.8 release)
 
 Download the offline archive from the GitHub Release assets, extract and run the installer — no network/npm install is required at runtime:
 
 ```sh
-tar -xzf stayAlive-v0.0.7-offline.tar.gz
-cd stayAlive-v0.0.7-offline
-./install-offline.sh "$HOME/.local/share/opencode/stayAlive-v0.0.7"
+tar -xzf stayAlive-v0.0.8-offline.tar.gz
+cd stayAlive-v0.0.8-offline
+./install-offline.sh "$HOME/.local/share/opencode/stayAlive-v0.0.8"
 ```
 
 Then point `plugins` at the absolute installed directory in `opencode.jsonc`:
@@ -59,7 +59,7 @@ Then point `plugins` at the absolute installed directory in `opencode.jsonc`:
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "/ABS/PATH/.local/share/opencode/stayAlive-v0.0.7",
+      "package": "/ABS/PATH/.local/share/opencode/stayAlive-v0.0.8",
       "options": {}
     }
   ]
@@ -136,6 +136,7 @@ Memories are never injected for title generation, compaction, `generate` audits 
 | `collab_message_send` | Encrypt/sign capability-checked message over active link with optional authenticated `thread_id`/`reply_to`; mailbox delivery or manual encrypted envelope token fallback. |
 | `collab_message_reply` | Conversationally reply to a stored inbound message; inherits authenticated thread, records reply_to correlation and requires matching directional capability. |
 | `collab_messages_list` | Browse stored conversation history filtered by link/thread/direction/type/status with optional parsed decrypted payload; no network/mailbox side effects. |
+| `collab_thread_summary` | Read-only conversation digest grouped by explicit thread/reply-chain root across authorized links: message/inbound/outbound/reply/task-assignment/task-report/pending counts, latest direction/type/status/preview, peer node and needsReply state; filters by link/thread limit, newest activity first; no mailbox/send side effects. |
 | `collab_inbox_sync` | Explicitly decrypt/verify mailbox envelopes or manual token; queues pending messages, quarantines tampered/invalid files. When `auto.receive` is explicitly granted, idle relay also performs bounded authorized sync/delivery automatically. |
 | `collab_message_get` | Read decrypted stored message payload and optionally update status `read/processed/rejected`; no automatic reply/directive execution. |
 | `collab_task_assign` | Management parent→child encrypted task directive requiring `task.assign`. |
@@ -340,9 +341,9 @@ Four parameterized Aurora autonomous hierarchy regressions completed with zero f
 
 Additional high-intensity/cluster regressions also pass with zero failures/violations: `intensity_r5` 61 containers/2,880 items; `intensity_r6` 31 containers/6,000 items; optimized incremental task-item run `intensity_r6_optimized1` 31 containers/6,000 items zero violations; enlarged mixed suite `intensity_full_round3` store13,284 actions +1,100 encrypted messages +3 real OpenCode cycles; concurrent mixed `intensity_concurrent_round4`; cluster matrix `cluster_matrix_r1` three independent encrypted clusters simultaneously totaling68 containers/142 directives/2,370 items.
 
-Normalized-collaboration-message regressions (`norm_full_r1`, `norm_large_r1`) re-run isolated unit tests, multi-container SQLite/collab/runtime and encrypted lifecycle restart flows on v0.0.7 code. Earlier encrypted-state optimization regressions (`opt_full_r1`, `opt_large_r1`) passed v0.0.6 with failures=0/violations=0.
+Structure/conversation-digest regressions (`summary_full_r1`) validate the read-only `collab_thread_summary` tool/module on v0.0.8 code. Normalized-collaboration-message regressions (`norm_full_r1`, `norm_large_r1`) passed v0.0.7 with zero failures/violations. Earlier encrypted-state optimization regressions (`opt_full_r1`, `opt_large_r1`) passed v0.0.6 with failures=0/violations=0.
 
-Security-hardening regressions (`security_full_r2`, `security_large_r1`): isolated typecheck+121 tests, multi-container SQLite/collab/runtime suite failures=0; `security_large_r1`33 initial containers+66 lifecycle executions/64 directives/960 items zero violations with encrypted identities unlocking via0600 key sidecars across fresh containers. Collab oversized malicious spam files are now verified as removed rather than quarantined.
+Security-hardening regressions (`security_full_r2`, `security_large_r1`): isolated typecheck+124 tests, multi-container SQLite/collab/runtime suite failures=0; `security_large_r1`33 initial containers+66 lifecycle executions/64 directives/960 items zero violations with encrypted identities unlocking via0600 key sidecars across fresh containers. Collab oversized malicious spam files are now verified as removed rather than quarantined.
 
 Ultra-scale complex development + anthropomorphic restart survival lifecycle regressions (`scripts/docker-test/run_large_system_simulation.sh`, `large_system_lifecycle.mjs`): `hyper_system_r1` 16 domains×5 workers×12 directives×30 items with12 services/domain and3 sleep/wake cycles —97 initial containers +291 lifecycle container executions,192 encrypted directives,5,760 deliverables, zero failures/violations; `hyper_system_r2`24 domains×6 workers×8 directives×20 items with16 services/domain and3 lifecycles —169 initial containers +507 lifecycle executions,192 directives,3,840 deliverables, zero failures/violations. Each container is destroyed/recreated across wake cycles while recalling persisted memories/journal/tasks/goals, writing wake diary+reflection+handoff entries, and verifying exact heartbeat/memory/journal deltas and SQLite integrity on every node. See [`scripts/docker-test/README.md`](scripts/docker-test/README.md).
 

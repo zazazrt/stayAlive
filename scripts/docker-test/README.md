@@ -209,3 +209,14 @@ Remote validation：
 - `norm_full_r1`：isolated unit121 tests（120 pass/1 skip）+SQLite wave+collab waves240/320加密消息+runtime2 cycles；failures=0 resultFiles89。
 - `norm_large_r1`：5 domains×2 workers×6 directives×10 items；16 initial containers+32 lifecycle executions；failures=0/violations=[]；32 wakes全部delta精确；rootStateChars **10668**（相比`opt_large_r1`41441下降74.3%；messagesInMeta=0）；root table35 rows/manager25 rows/worker9 rows；root DB/key mode600；102.6s。
 - `norm_unit_final`（最终无secondary-index schema）：remote isolated121 tests（120 pass/1 skip）/failures=0；`norm_large_r2`：4 domains×2 workers×4 directives×5 items，13 initial containers+13 lifecycle executions；failures=0/violations=[]；13 wakes全部delta精确；rootStateChars8666；root table20 rows且仅有UNIQUE id autoindex、无多余secondary indexes；71.1s。
+
+### v0.0.8 结构模块化 + 人类式协作线程摘要（2027-01-01）
+
+新增功能/结构：
+- 独立纯模块`src/collab-summary.ts`：`summarizeCollabThreads()`按显式thread或reply_to链根聚合线程，安全处理missing-parent/reply-cycle；不做I/O副作用。
+- `CollabService.threadDigests()`薄封装；新只读工具`collab_thread_summary`支持link_id/thread_id/limit过滤，返回每线程message/inbound/outbound/reply/task_assign/task_report/pending计数、statusCounts/typeCounts、first/last时间、最新message方向/type/status/preview、peerNodeId、`needsReply`；metadata含totalThreads/matchedMessages/returned/latestThreadId。
+- 不读取mailbox、不触发发送/envelope ingestion/自动交互；便于人类式对话回顾和管理层监督。
+
+验证：
+- 本地typecheck+124 tests pass；新增pure module/service/plugin tool调用测试覆盖thread分组、reply-chain根解析、cycle防护、link隔离、limit/sort、计数/needsReply、service对话摘要。
+- `summary_full_r1`：remote isolated container124 tests（123 pass/1 skip）+SQLite multi-container+collab waves240/320 encrypted messages+runtime2 cycles；failures=0 resultFiles89；18.9s unit duration。

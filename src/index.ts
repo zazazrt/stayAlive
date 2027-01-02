@@ -25,6 +25,7 @@ import {
   CollabMessageSendInput,
   CollabMessagesListInput,
   CollabPairAuthorizeInput,
+  CollabThreadSummaryInput,
   CollabPairCompleteInput,
   CollabStatusInput,
   CollabStatusReportInput,
@@ -1879,6 +1880,38 @@ export default Plugin.define({
               return {
                 content: messages.length === 0 ? "No matching collaboration messages." : JSON.stringify({ messages }, null, 2),
                 metadata: { count: messages.length },
+              }
+            } catch (error) {
+              return collabToolError(error)
+            }
+          },
+        })
+
+        editor.add({
+          name: "collab_thread_summary",
+          description:
+            "Read-only decrypted-state conversation digest grouped by explicit thread/reply-chain root across authorized links: message/inbound/outbound/reply/task-assignment/task-report/pending counts, latest direction/type/status/preview, peer node and whether latest inbound message still needs explicit handling. Filters by link_id/thread_id, newest activity first; never reads mailbox files, sends messages or triggers automatic interaction.",
+          input: CollabThreadSummaryInput,
+          execute: async (rawInput): Promise<Tool.Result> => {
+            const input = (rawInput ?? {}) as Record<string, unknown>
+            try {
+              const limitRaw = asNumber(input.limit)
+              const summary = requireCollab().threadDigests({
+                linkId: asString(input.link_id),
+                threadId: asString(input.thread_id),
+                limit: limitRaw !== undefined ? Math.round(limitRaw) : undefined,
+              })
+              return {
+                content:
+                  summary.totalThreads === 0
+                    ? "No matching collaboration conversation threads."
+                    : JSON.stringify(summary, null, 2),
+                metadata: {
+                  totalThreads: summary.totalThreads,
+                  matchedMessages: summary.matchedMessages,
+                  returned: summary.returned,
+                  latestThreadId: summary.threads[0]?.threadId ?? null,
+                },
               }
             } catch (error) {
               return collabToolError(error)

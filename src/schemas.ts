@@ -591,6 +591,16 @@ export const CollabMessagesListInput: JsonSchema = {
   },
 }
 
+export const CollabThreadSummaryInput: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    link_id: { type: "string", minLength: 8, maxLength: 100 },
+    thread_id: { type: "string", minLength: 8, maxLength: 120 },
+    limit: { type: "integer", minimum: 1, maximum: 100, description: "Maximum conversation threads to return, newest activity first." },
+  },
+}
+
 export const CollabTaskReportInput: JsonSchema = {
   type: "object",
   additionalProperties: false,
