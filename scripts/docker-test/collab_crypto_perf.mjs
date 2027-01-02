@@ -60,6 +60,10 @@ try {
   if (firstId) B.service.getMessage(firstId)
   const readMs = performance.now() - readStart
   const afterSyncRaw = (B.store.getMeta("collab.state.v1") ?? "").length
+  const processedCount = synced.processed.length
+  const rejectedCount = synced.rejectedFiles.length
+  for (const item of nodes) item.store.close()
+  nodes.length = 0
   console.log(JSON.stringify({
     count,
     payloadChars,
@@ -67,8 +71,8 @@ try {
     syncMs: +syncMs.toFixed(1),
     readMs: +readMs.toFixed(1),
     totalMs: +(sendMs + syncMs + readMs).toFixed(1),
-    processed: synced.processed.length,
-    rejected: synced.rejectedFiles.length,
+    processed: processedCount,
+    rejected: rejectedCount,
     senderStateChars: afterSendRaw,
     receiverStateChars: afterSyncRaw,
     senderDbBytes: fs.statSync(path.join(dir, "perf-a.db")).size,

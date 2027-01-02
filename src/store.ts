@@ -149,6 +149,28 @@ interface SqliteModule {
   DatabaseSync: new (location: string, options?: Record<string, unknown>) => SqliteDatabase
 }
 
+export interface CollabMessageStorageRow {
+  readonly id: string
+  readonly linkId: string
+  readonly peerNodeId: string
+  readonly direction: "outbound" | "inbound"
+  readonly seq: number
+  readonly type: string
+  readonly sentAt: number
+  readonly payloadText: string
+  readonly status: string
+  readonly note: string | null
+  readonly receivedAt: number | null
+  readonly threadId: string | null
+  readonly replyTo: string | null
+  readonly autoDeliveryPending: boolean
+}
+
+export interface CollabMessageStorageChanges {
+  readonly upserts: readonly CollabMessageStorageRow[]
+  readonly deleteIds: readonly string[]
+}
+
 interface TaskRowItem {
   readonly position: number
   readonly title: string
@@ -256,7 +278,7 @@ export function defaultDatabasePath(): string {
   return path.join(dataHome, "opencode", "stayalive", "memory.db")
 }
 
-const SCHEMA_VERSION = 2
+const SCHEMA_VERSION = 3
 
 const REQUIREMENT_STATUSES = ["active", "in_progress", "fulfilled", "superseded", "cancelled"] as const
 const GOAL_STATUSES = ["active", "paused", "completed", "cancelled"] as const
@@ -619,6 +641,26 @@ CREATE TABLE IF NOT EXISTS work_journal (
 CREATE INDEX IF NOT EXISTS idx_journal_session ON work_journal(session_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_journal_project ON work_journal(project_scope, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_journal_project_id ON work_journal(project_scope, id DESC);
+
+CREATE TABLE IF NOT EXISTS collab_messages (
+  row_order INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  link_id TEXT NOT NULL,
+  peer_node_id TEXT NOT NULL,
+  direction TEXT NOT NULL CHECK(direction IN ('outbound','inbound')),
+  seq INTEGER NOT NULL,
+  type TEXT NOT NULL,
+  sent_at INTEGER NOT NULL,
+  payload_text TEXT NOT NULL,
+  status TEXT NOT NULL,
+  note TEXT,
+  received_at INTEGER,
+  thread_id TEXT,
+  reply_to TEXT,
+  auto_delivery_pending INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS worker_state (
   session_id TEXT PRIMARY KEY,
@@ -1866,6 +1908,113 @@ export class MemoryStore {
         key,
         value,
       )
+    })
+  }
+
+  collabMessagesLoad(): CollabMessageStorageRow[] {
+    const db = this.connection()
+    const rows = this.queryAll(
+      db,
+      `SELECT id,link_id,peer_node_id,direction,seq,type,sent_at,payload_text,status,note,received_at,thread_id,reply_to,auto_delivery_pending
+       FROM collab_messages ORDER BY row_order ASC`,
+    )
+    return rows.map((row) => ({
+      id: String(row.id),
+      linkId: String(row.link_id),
+      peerNodeId: String(row.peer_node_id),
+      direction: String(row.direction) === "inbound" ? "inbound" : "outbound",
+      seq: Number(row.seq ?? 0),
+      type: String(row.type),
+      sentAt: Number(row.sent_at ?? 0),
+      payloadText: String(row.payload_text ?? ""),
+      status: String(row.status ?? "pending"),
+      note: row.note === null || row.note === undefined ? null : String(row.note),
+      receivedAt: row.received_at === null || row.received_at === undefined ? null : Number(row.received_at),
+      threadId: row.thread_id === null || row.thread_id === undefined ? null : String(row.thread_id),
+      replyTo: row.reply_to === null || row.reply_to === undefined ? null : String(row.reply_to),
+      autoDeliveryPending: Number(row.auto_delivery_pending ?? 0) === 1,
+    }))
+  }
+
+  collabMessagesReplaceAll(rows: readonly CollabMessageStorageRow[]): void {
+    this.withTransaction(() => {
+      const db = this.connection()
+      this.execute(db, "DELETE FROM collab_messages")
+      const now = Date.now()
+      for (const row of rows) {
+        this.execute(
+          db,
+          `INSERT INTO collab_messages(
+            id,link_id,peer_node_id,direction,seq,type,sent_at,payload_text,status,note,received_at,thread_id,reply_to,auto_delivery_pending,created_at,updated_at
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          row.id,
+          row.linkId,
+          row.peerNodeId,
+          row.direction,
+          row.seq,
+          row.type,
+          row.sentAt,
+          row.payloadText,
+          row.status,
+          row.note,
+          row.receivedAt,
+          row.threadId,
+          row.replyTo,
+          row.autoDeliveryPending ? 1 : 0,
+          now,
+          now,
+        )
+      }
+    })
+  }
+
+  collabMessagesApply(changes: CollabMessageStorageChanges): void {
+    if (changes.upserts.length === 0 && changes.deleteIds.length === 0) return
+    this.withTransaction(() => {
+      const db = this.connection()
+      const now = Date.now()
+      for (const row of changes.upserts) {
+        this.execute(
+          db,
+          `INSERT INTO collab_messages(
+            id,link_id,peer_node_id,direction,seq,type,sent_at,payload_text,status,note,received_at,thread_id,reply_to,auto_delivery_pending,created_at,updated_at
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          ON CONFLICT(id) DO UPDATE SET
+            link_id=excluded.link_id,
+            peer_node_id=excluded.peer_node_id,
+            direction=excluded.direction,
+            seq=excluded.seq,
+            type=excluded.type,
+            sent_at=excluded.sent_at,
+            payload_text=excluded.payload_text,
+            status=excluded.status,
+            note=excluded.note,
+            received_at=excluded.received_at,
+            thread_id=excluded.thread_id,
+            reply_to=excluded.reply_to,
+            auto_delivery_pending=excluded.auto_delivery_pending,
+            updated_at=excluded.updated_at`,
+          row.id,
+          row.linkId,
+          row.peerNodeId,
+          row.direction,
+          row.seq,
+          row.type,
+          row.sentAt,
+          row.payloadText,
+          row.status,
+          row.note,
+          row.receivedAt,
+          row.threadId,
+          row.replyTo,
+          row.autoDeliveryPending ? 1 : 0,
+          now,
+          now,
+        )
+      }
+      for (const id of changes.deleteIds) {
+        this.execute(db, "DELETE FROM collab_messages WHERE id = ?", id)
+      }
     })
   }
 

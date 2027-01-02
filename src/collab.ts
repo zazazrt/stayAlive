@@ -15,6 +15,7 @@ import {
 import { existsSync, lstatSync, opendirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { hostname } from "node:os"
 import path from "node:path"
+import type { CollabMessageStorageChanges, CollabMessageStorageRow } from "./store.ts"
 import {
   AtRestSecrets,
   ensurePrivateDirectory,
@@ -28,6 +29,7 @@ import {
 } from "./storage-security.ts"
 
 const COLLAB_META_KEY = "collab.state.v1"
+const COLLAB_MESSAGES_META_KEY = "collab.messages.normalized.v1"
 const COLLAB_STATE_VERSION = 1
 const TOKEN_PREFIX = "sac1."
 const ENVELOPE_TOKEN_PREFIX = "sae1."
@@ -181,6 +183,7 @@ interface CollabState {
   links: CollabLinkRecord[]
   messages: CollabMessageRecord[]
   acceptedTasks?: CollabAcceptedTaskRecord[]
+  messageRevision?: number
 }
 
 export interface CollabAcceptedTaskView {
@@ -247,6 +250,9 @@ export interface CollabServiceOptions {
     getMeta(key: string): string | undefined
     setMeta(key: string, value: string): void
     withTransaction?: <T>(fn: () => T) => T
+    collabMessagesLoad?: () => CollabMessageStorageRow[]
+    collabMessagesReplaceAll?: (rows: readonly CollabMessageStorageRow[]) => void
+    collabMessagesApply?: (changes: CollabMessageStorageChanges) => void
   }
   readonly nodeName?: string
   readonly mailboxDir?: string
@@ -726,6 +732,9 @@ function identityPublicForToken(identity: CollabIdentityRecord): CollabNodePubli
 export class CollabService {
   private state: CollabState | undefined
   private stateRaw: string | undefined
+  private normalizedMessageStorage = false
+  private persistedMessageIds = new Set<string>()
+  private persistedMessageRows = new Map<string, CollabMessageStorageRow>()
   private readonly encryptedFieldCache = new Map<string, { readonly plaintext: string; readonly ciphertext: string }>()
   private readonly options: CollabServiceOptions
   private readonly now: () => number
@@ -741,7 +750,83 @@ export class CollabService {
   private invalidateStateCache(): void {
     this.state = undefined
     this.stateRaw = undefined
+    this.normalizedMessageStorage = false
+    this.persistedMessageIds.clear()
+    this.persistedMessageRows.clear()
     this.encryptedFieldCache.clear()
+  }
+
+  private supportsNormalizedMessageStorage(): boolean {
+    const store = this.options.store
+    return typeof store.collabMessagesLoad === "function" &&
+      typeof store.collabMessagesReplaceAll === "function" &&
+      typeof store.collabMessagesApply === "function"
+  }
+
+  private sameStorageRow(a: CollabMessageStorageRow | undefined, b: CollabMessageStorageRow): boolean {
+    return (
+      a !== undefined &&
+      a.linkId === b.linkId &&
+      a.peerNodeId === b.peerNodeId &&
+      a.direction === b.direction &&
+      a.seq === b.seq &&
+      a.type === b.type &&
+      a.sentAt === b.sentAt &&
+      a.payloadText === b.payloadText &&
+      a.status === b.status &&
+      a.note === b.note &&
+      a.receivedAt === b.receivedAt &&
+      a.threadId === b.threadId &&
+      a.replyTo === b.replyTo &&
+      a.autoDeliveryPending === b.autoDeliveryPending
+    )
+  }
+
+  private messageToStorageRow(message: CollabMessageRecord): CollabMessageStorageRow {
+    return {
+      id: message.id,
+      linkId: message.linkId,
+      peerNodeId: message.peerNodeId,
+      direction: message.direction,
+      seq: message.seq,
+      type: message.type,
+      sentAt: message.sentAt,
+      payloadText: this.encryptFieldCached(
+        collabMessagePayloadContext(message.id, message.linkId),
+        message.payloadText,
+      ),
+      status: message.status,
+      note: message.note ?? null,
+      receivedAt: message.receivedAt ?? null,
+      threadId: message.threadId ?? null,
+      replyTo: message.replyTo ?? null,
+      autoDeliveryPending: Boolean(message.autoDeliveryPending),
+    }
+  }
+
+  private recordFromNormalizedRow(row: CollabMessageStorageRow): CollabMessageRecord {
+    const payloadContext = collabMessagePayloadContext(row.id, row.linkId)
+    const payloadText = this.secrets.decryptString(row.payloadText, payloadContext)
+    if (this.secrets.isEncrypted(row.payloadText)) {
+      this.cacheEncryptedField(payloadContext, payloadText, row.payloadText)
+    }
+    const record: CollabMessageRecord = {
+      id: row.id,
+      linkId: row.linkId,
+      peerNodeId: row.peerNodeId,
+      direction: row.direction,
+      seq: row.seq,
+      type: row.type as CollabMessageType,
+      payloadText,
+      sentAt: row.sentAt,
+      receivedAt: row.receivedAt ?? null,
+      status: row.status as CollabMessageStatus,
+      note: row.note ?? null,
+      threadId: row.threadId ?? null,
+      replyTo: row.replyTo ?? null,
+    }
+    if (row.autoDeliveryPending) record.autoDeliveryPending = true
+    return record
   }
 
   private cacheEncryptedField(context: string, plaintext: string, ciphertext: string): void {
@@ -757,6 +842,8 @@ export class CollabService {
   }
 
   private pruneEncryptedFieldCache(state: CollabState): void {
+    const maximumLiveEntries = state.messages.length + (state.identity ? 2 : 0)
+    if (this.encryptedFieldCache.size <= maximumLiveEntries) return
     const activeContexts = new Set<string>()
     if (state.identity) {
       activeContexts.add(COLLAB_IDENTITY_SIGNING_CONTEXT)
@@ -800,6 +887,9 @@ export class CollabService {
     if (!raw) {
       this.state = { version: COLLAB_STATE_VERSION, invites: [], links: [], messages: [], acceptedTasks: [] }
       this.stateRaw = undefined
+      this.normalizedMessageStorage = false
+      this.persistedMessageIds.clear()
+      this.persistedMessageRows.clear()
       this.encryptedFieldCache.clear()
       return this.state
     }
@@ -846,26 +936,41 @@ export class CollabService {
           encryptionPrivate,
         }
       }
-      const messages = parsed.messages.map((rawMessage) => {
-        if (
-          !rawMessage ||
-          typeof rawMessage !== "object" ||
-          typeof rawMessage.payloadText !== "string" ||
-          typeof rawMessage.id !== "string" ||
-          typeof rawMessage.linkId !== "string"
-        ) {
-          throw new Error("bad message shape")
-        }
-        const payloadContext = collabMessagePayloadContext(rawMessage.id, rawMessage.linkId)
-        const payloadText = this.secrets.decryptString(rawMessage.payloadText, payloadContext)
-        if (this.secrets.isEncrypted(rawMessage.payloadText)) {
-          this.cacheEncryptedField(payloadContext, payloadText, rawMessage.payloadText)
-        }
-        return {
-          ...rawMessage,
-          payloadText,
-        }
-      })
+      const useNormalizedMessages =
+        this.supportsNormalizedMessageStorage() &&
+        this.options.store.getMeta(COLLAB_MESSAGES_META_KEY) === "1"
+      let messages: CollabMessageRecord[]
+      if (useNormalizedMessages && this.options.store.collabMessagesLoad) {
+        const rows = this.options.store.collabMessagesLoad()
+        messages = rows.map((row) => this.recordFromNormalizedRow(row))
+        this.persistedMessageIds = new Set(rows.map((row) => row.id))
+        this.persistedMessageRows = new Map(rows.map((row) => [row.id, row]))
+        this.normalizedMessageStorage = true
+      } else {
+        messages = parsed.messages.map((rawMessage) => {
+          if (
+            !rawMessage ||
+            typeof rawMessage !== "object" ||
+            typeof rawMessage.payloadText !== "string" ||
+            typeof rawMessage.id !== "string" ||
+            typeof rawMessage.linkId !== "string"
+          ) {
+            throw new Error("bad message shape")
+          }
+          const payloadContext = collabMessagePayloadContext(rawMessage.id, rawMessage.linkId)
+          const payloadText = this.secrets.decryptString(rawMessage.payloadText, payloadContext)
+          if (this.secrets.isEncrypted(rawMessage.payloadText)) {
+            this.cacheEncryptedField(payloadContext, payloadText, rawMessage.payloadText)
+          }
+          return {
+            ...rawMessage,
+            payloadText,
+          }
+        })
+        this.persistedMessageIds.clear()
+        this.persistedMessageRows.clear()
+        this.normalizedMessageStorage = false
+      }
       this.state = {
         version: COLLAB_STATE_VERSION,
         identity,
@@ -876,6 +981,10 @@ export class CollabService {
           autoDeliveryTimes: Array.isArray(link.autoDeliveryTimes) ? link.autoDeliveryTimes : [],
         })),
         messages,
+        messageRevision:
+          typeof parsed.messageRevision === "number" && Number.isFinite(parsed.messageRevision)
+            ? parsed.messageRevision
+            : undefined,
         acceptedTasks: Array.isArray(parsed.acceptedTasks)
           ? parsed.acceptedTasks
               .filter(
@@ -911,7 +1020,7 @@ export class CollabService {
     }
   }
 
-  private encodeStateForStorage(state: CollabState): string {
+  private encodeStateForStorage(state: CollabState, includeMessages = true): string {
     this.pruneEncryptedFieldCache(state)
     const identity = state.identity
       ? {
@@ -926,19 +1035,71 @@ export class CollabService {
           ),
         }
       : undefined
-    const messages = state.messages.map((message) => ({
-      ...message,
-      payloadText: this.encryptFieldCached(
-        collabMessagePayloadContext(message.id, message.linkId),
-        message.payloadText,
-      ),
-    }))
+    const messages = includeMessages
+      ? state.messages.map((message) => ({
+          ...message,
+          payloadText: this.encryptFieldCached(
+            collabMessagePayloadContext(message.id, message.linkId),
+            message.payloadText,
+          ),
+        }))
+      : []
     return JSON.stringify({ ...state, identity, messages })
+  }
+
+  private persistNormalizedMessages(state: CollabState): boolean {
+    const store = this.options.store
+    if (
+      typeof store.collabMessagesLoad !== "function" ||
+      typeof store.collabMessagesReplaceAll !== "function" ||
+      typeof store.collabMessagesApply !== "function"
+    ) {
+      return false
+    }
+    const rows = state.messages.map((message) => this.messageToStorageRow(message))
+    const nextIds = new Set(rows.map((row) => row.id))
+    const nextRowsById = new Map<string, CollabMessageStorageRow>()
+    for (const row of rows) nextRowsById.set(row.id, row)
+    const forceReplace =
+      !this.normalizedMessageStorage || store.getMeta(COLLAB_MESSAGES_META_KEY) !== "1"
+    let semanticChanged = false
+    if (forceReplace) {
+      store.collabMessagesReplaceAll(rows)
+      store.setMeta(COLLAB_MESSAGES_META_KEY, "1")
+      semanticChanged = rows.length > 0
+    } else {
+      const upserts: CollabMessageStorageRow[] = []
+      const deleteIds: string[] = []
+      for (const row of rows) {
+        if (!this.sameStorageRow(this.persistedMessageRows.get(row.id), row)) upserts.push(row)
+      }
+      for (const previousId of this.persistedMessageIds) {
+        if (!nextIds.has(previousId)) deleteIds.push(previousId)
+      }
+      if (upserts.length > 0 || deleteIds.length > 0) {
+        store.collabMessagesApply({ upserts, deleteIds })
+        semanticChanged = true
+      }
+    }
+    this.normalizedMessageStorage = true
+    this.persistedMessageIds = nextIds
+    this.persistedMessageRows = nextRowsById
+    return semanticChanged
   }
 
   private saveState(): void {
     const state = this.loadState()
     this.pruneState(state)
+    if (this.supportsNormalizedMessageStorage()) {
+      const messagesChanged = this.persistNormalizedMessages(state)
+      if (messagesChanged) state.messageRevision = (state.messageRevision ?? 0) + 1
+      const encoded = this.encodeStateForStorage(state, false)
+      this.options.store.setMeta(COLLAB_META_KEY, encoded)
+      this.stateRaw = encoded
+      this.normalizedMessageStorage = true
+      this.secureDatabaseFiles()
+      return
+    }
     const encoded = this.encodeStateForStorage(state)
     this.options.store.setMeta(COLLAB_META_KEY, encoded)
     this.stateRaw = encoded

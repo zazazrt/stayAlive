@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.0.7 — 2027-01-01
+
+Deep collaboration-message storage/runtime normalization release.
+
+### Optimization
+- Added normalized SQLite `collab_messages` table (schema version3): message rows live outside monolithic `collab.state.v1`, while state JSON retains identity/links/invites/accepted-task metadata.
+- Send/receive/status mutations update only changed message row(s) via `collab_messagesApply({upserts,deleteIds})`; removed/pruned messages transactionally delete rows. Incremental encrypted-field reuse continues row-by-row.
+- Direct persisted-row field comparison replaces per-save signature allocations; bounded encrypted-field/HKDF-key caches retain live-state bounds.
+- Legacy monolithic-blob databases migrate atomically on first write (`collab.messages.normalized.v1=1`); legacy messages stay decryptable.
+- Monotonic `messageRevision` advances on normalized row changes so other processes reload changed message status/content.
+- Local120-message benchmark (800-byte payloads): total611.6ms vs v0.0.6 1,247.7ms(**2.04x faster**) vs v0.0.5 2,835.8ms(**4.64x faster**); send313.6ms vs675.6ms(2.15x),sync296.9ms vs570.7ms(1.92x),read1.0ms vs1.4ms; state JSON2,241/2,613 chars vs v0.0.6 55,900/57,617(**-96%**); closed SQLite files253,952 bytes vs311,296/319,488(**-18.4%/-20.5%**).
+- Omitted unused secondary indexes on `collab_messages` (loads use row_order primary key; mutations use UNIQUE id autoindex), reducing write amplification.
+- Added regressions for normalized rows/encrypted compression reuse, legacy blob migration/decrypt/reopen, cross-process revision reload, schema version3.
+
+### Validation
+- Local typecheck +121 tests pass.
+- Remote `norm_full_r1`: unit121 tests(120 pass/1 skip)+full isolated multi-container SQLite/collab/runtime suite failures=0.
+- Remote `norm_large_r1`: encrypted lifecycle restart simulation failures=0/violations=0; normalized table rows root35/manager25/worker9, messagesInMeta=0, root stateChars10,668 vs prior41,441(-74.3%), DB/key mode600.
+- Final no-secondary-index schema revalidated remotely: `norm_unit_final`121 tests(120 pass/1 skip)/failures=0; `norm_large_r2`13 initial+13 lifecycle executions,failures=0/violations=0,13 wakes exact deltas,root table20 rows with only UNIQUE-id autoindex,rootStateChars8666.
+
 ## v0.0.6 — 2027-01-01
 
 Deep encrypted-state storage/runtime optimization release.

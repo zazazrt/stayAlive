@@ -32,6 +32,13 @@ const dbReport = (dbFile, label) => {
     try {
       const parsed = JSON.parse(metaRaw)
       const messageCounts = {}
+      const hasNormalizedTable = Boolean(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='collab_messages'").get())
+      if (hasNormalizedTable) {
+        for (const row of db.prepare("SELECT direction, type, COUNT(*) AS n FROM collab_messages GROUP BY direction, type").all()) {
+          const key = `${row.direction}:${row.type}`
+          messageCounts[key] = (messageCounts[key] ?? 0) + Number(row.n ?? 0)
+        }
+      }
       for (const message of parsed.messages ?? []) {
         const key = `${message.direction}:${message.type}`
         messageCounts[key] = (messageCounts[key] ?? 0) + 1

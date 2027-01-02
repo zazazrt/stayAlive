@@ -472,7 +472,7 @@ test("constructing MemoryStore repeatedly against the same file keeps schema ide
     const raw = new DatabaseSync(file)
     const versions = raw.prepare("SELECT value FROM meta WHERE key = 'schema_version'").all()
     assert.equal(versions.length, 1)
-    assert.equal(String(versions[0].value), "2")
+    assert.equal(String(versions[0].value), "3")
     raw.close()
   } finally {
     await fs.rm(dir, { recursive: true, force: true })

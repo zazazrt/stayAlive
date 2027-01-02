@@ -42,14 +42,14 @@ Or remove the local `./` entry and install from Git:
 opencode plugin add 'git+https://github.com/zazazrt/stayAlive.git'
 ```
 
-### Offline install (v0.0.6 release)
+### Offline install (v0.0.7 release)
 
 Download the offline archive from the GitHub Release assets, extract and run the installer — no network/npm install is required at runtime:
 
 ```sh
-tar -xzf stayAlive-v0.0.6-offline.tar.gz
-cd stayAlive-v0.0.6-offline
-./install-offline.sh "$HOME/.local/share/opencode/stayAlive-v0.0.6"
+tar -xzf stayAlive-v0.0.7-offline.tar.gz
+cd stayAlive-v0.0.7-offline
+./install-offline.sh "$HOME/.local/share/opencode/stayAlive-v0.0.7"
 ```
 
 Then point `plugins` at the absolute installed directory in `opencode.jsonc`:
@@ -59,7 +59,7 @@ Then point `plugins` at the absolute installed directory in `opencode.jsonc`:
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "/ABS/PATH/.local/share/opencode/stayAlive-v0.0.6",
+      "package": "/ABS/PATH/.local/share/opencode/stayAlive-v0.0.7",
       "options": {}
     }
   ]
@@ -265,7 +265,7 @@ Environment variables:
 - `STAYALIVE_DB` — override database path.
 - `STAYALIVE_SCOPE` or `STAYALIVE_PROJECT` — override the project scope identifier instead of deriving `project:<directory>`.
 
-## Security hardening and encrypted-state optimization (v0.0.6)
+## Security hardening and encrypted-state optimization (v0.0.7)
 
 See [`docs/SECURITY.md`](docs/SECURITY.md) for the full threat model. Highlights:
 - Collaboration identity private keys and stored message payload text are AES-256-GCM encrypted at rest inside SQLite using an owner-only sidecar master key (`<db>.stayalive-key`, mode0600) or injected `STAYALIVE_SECRET_KEY` / `STAYALIVE_SECRET_KEY_FILE`. Missing/permissive keys fail closed.
@@ -275,10 +275,11 @@ See [`docs/SECURITY.md`](docs/SECURITY.md) for the full threat model. Highlights
 - Tool schemas enforce content/item/count bounds; failed transactions invalidate collaboration cache; prepared statement cache/search candidate scoring are bounded and optimized.
 - Host deployments should configure OpenCode tool-permission approval for pairing/send/revoke tools; scope labels remain organization boundaries within a trusted profile database rather than hostile multi-tenant isolation.
 
-Encrypted-state deep optimization (v0.0.6):
+Encrypted-state deep optimization (v0.0.6/v0.0.7):
 - Large encrypted fields (>=256 bytes whose compressed form saves space) use authenticated compression (`enc:v2:<iv>:<tag>:<deflateRaw>`), bounded to4MB decompressed output; small fields keep `enc:v1` and both legacy formats remain decryptable.
-- Unknown/unchanged identities and message payload fields reuse their existing ciphertext instead of being re-encrypted with a fresh IV on every SQLite state write. The cache is bounded to live state records; derived per-context HKDF keys are cached with a1024-entry bound.
-- Local120-message benchmark (800-byte payloads): send2.06x faster, encrypted mailbox sync2.47x faster, explicit read6.4x faster, total2.25x faster; persisted collaboration state JSON67% smaller and SQLite files37–38% smaller.
+- Unchanged identities/message payloads reuse their existing ciphertext instead of being re-encrypted with fresh IV on every SQLite write; per-context HKDF keys cached with1024-entry bound.
+- **v0.0.7 normalized message storage:** collaboration messages move out of the monolithic `collab.state.v1` JSON blob into indexed SQLite table `collab_messages`; state JSON keeps identity/links/invites/accepted tasks (~2KB) while encrypted payload rows update incrementally. Dirty detection compares stored row fields directly; `messageRevision` makes other processes reload changed rows; backlog pruning deletes table rows; legacy blob databases migrate atomically on first write. Schema version is now3.
+- Local120-message benchmark (800-byte payloads): total send+sync+read4.64x faster than v0.0.5 and2.04x faster than v0.0.6; `collab.state.v1` JSON shrunk98.7% vs v0.0.5 (-96% vs v0.0.6); closed SQLite files18–20% smaller than v0.0.6. Unused secondary indexes on `collab_messages` were omitted to reduce write amplification. Detailed before/after benchmarks are in `scripts/docker-test/README.md`.
 
 ## Database
 
@@ -308,7 +309,7 @@ All tables share a globally unique numeric id allocated from `memory_index(id, k
 | `memory_reads` | Per-session access history: `memory_id` → `memory_index(id)` cascade, `session_id`, `read_at`. |
 | `work_journal` | Persistent autonomous/handoff log: `session_id`, `project_scope`, `goal_id`, `task_id`, `kind`, `summary`, `details`, `next_step`, `evidence`, JSON `tags`, `created_at`; pruned to `maxJournalEntries` per project. |
 | `worker_state` | Per-session durable worker state: `project_scope`, `directory`, `status` (`active/idle/waiting_user/blocked/paused/completed`), `phase`, active goal/task ids, `cycle_count`, `stall_count`, `heartbeat_count`, `reflection_count`, `plan_count`, `tool_calls`, `failures`, `applied_updates`, `estimated_chars`, `loop_hash`, progress/wake timestamps, `lease_until`, `automation_id`, `next_wake_at`, `last_error`, `last_summary`, `next_step`, `blocker_reason`, `pause_reason`, `started_at`, `updated_at`. |
-| `meta` | Schema metadata including `schema_version` (currently `2`) and `collab.state.v1` persisted collab identity keys/links/invites/messages. Collab private keys never leave this local row/tool outputs; DB files chmod0600 best effort. |
+| `meta` | Schema metadata including `schema_version` (currently `3`) and `collab.state.v1` persisted collab identity keys/links/invites/accepted-task metadata. Collab message rows live in normalized `collab_messages` table with encrypted payload column; private keys never leave local encrypted columns/tool outputs; DB files enforced0600. |
 
 Indexes exist on scope/pinned columns, task list status, task item ordering and read sessions. Opening an older database with the v1 generic `memories` table automatically migrates rows into the matching human tables (preserving ids, keys, tags, task checklist items and reads) and drops the legacy table.
 
@@ -339,9 +340,9 @@ Four parameterized Aurora autonomous hierarchy regressions completed with zero f
 
 Additional high-intensity/cluster regressions also pass with zero failures/violations: `intensity_r5` 61 containers/2,880 items; `intensity_r6` 31 containers/6,000 items; optimized incremental task-item run `intensity_r6_optimized1` 31 containers/6,000 items zero violations; enlarged mixed suite `intensity_full_round3` store13,284 actions +1,100 encrypted messages +3 real OpenCode cycles; concurrent mixed `intensity_concurrent_round4`; cluster matrix `cluster_matrix_r1` three independent encrypted clusters simultaneously totaling68 containers/142 directives/2,370 items.
 
-Encrypted-state optimization regressions (`opt_full_r1`, `opt_large_r1`) re-run isolated unit tests, multi-container SQLite/collab/runtime and encrypted lifecycle restart flows on v0.0.6 code.
+Normalized-collaboration-message regressions (`norm_full_r1`, `norm_large_r1`) re-run isolated unit tests, multi-container SQLite/collab/runtime and encrypted lifecycle restart flows on v0.0.7 code. Earlier encrypted-state optimization regressions (`opt_full_r1`, `opt_large_r1`) passed v0.0.6 with failures=0/violations=0.
 
-Security-hardening regressions (`security_full_r2`, `security_large_r1`): isolated typecheck+119 tests, multi-container SQLite/collab/runtime suite failures=0; `security_large_r1`33 initial containers+66 lifecycle executions/64 directives/960 items zero violations with encrypted identities unlocking via0600 key sidecars across fresh containers. Collab oversized malicious spam files are now verified as removed rather than quarantined.
+Security-hardening regressions (`security_full_r2`, `security_large_r1`): isolated typecheck+121 tests, multi-container SQLite/collab/runtime suite failures=0; `security_large_r1`33 initial containers+66 lifecycle executions/64 directives/960 items zero violations with encrypted identities unlocking via0600 key sidecars across fresh containers. Collab oversized malicious spam files are now verified as removed rather than quarantined.
 
 Ultra-scale complex development + anthropomorphic restart survival lifecycle regressions (`scripts/docker-test/run_large_system_simulation.sh`, `large_system_lifecycle.mjs`): `hyper_system_r1` 16 domains×5 workers×12 directives×30 items with12 services/domain and3 sleep/wake cycles —97 initial containers +291 lifecycle container executions,192 encrypted directives,5,760 deliverables, zero failures/violations; `hyper_system_r2`24 domains×6 workers×8 directives×20 items with16 services/domain and3 lifecycles —169 initial containers +507 lifecycle executions,192 directives,3,840 deliverables, zero failures/violations. Each container is destroyed/recreated across wake cycles while recalling persisted memories/journal/tasks/goals, writing wake diary+reflection+handoff entries, and verifying exact heartbeat/memory/journal deltas and SQLite integrity on every node. See [`scripts/docker-test/README.md`](scripts/docker-test/README.md).
 

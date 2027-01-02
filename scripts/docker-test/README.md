@@ -185,3 +185,27 @@ scp scripts/*.sh scripts/*.mjs admin@<HOST>:/vol1/1000/staytest/stayAlive/script
 ```
 
 更新后先跑 `MODE=unit`，再 `MODE=store` / `MODE=collab` / `MODE=runtime`，需要完整回归时 `MODE=full`。结果下载后可将新性能指标与本基线对比。
+
+### v0.0.7 协作消息SQLite规范化存储优化验证（2027-01-01）
+
+优化：
+- 新增`schema_version=3`与`collab_messages`规范化表；message行独立存储，`collab.state.v1`只保留identity/links/invites/acceptedTasks等小状态。
+- 每次send/receive/status更新仅UPSERT/DELETE变化message行；直接字段比较替代每次state保存重建签名字符串；monotonic `messageRevision`保证跨进程reload；prune同步删除表行；legacy blob首次写入事务化迁移，row payload继续使用semantic-context AES-GCM认证压缩密文。
+
+Local benchmark（`scripts/docker-test/collab_crypto_perf.mjs`,120 messages×800-byte payload, closed SQLite sizes）：
+
+| metric | v0.0.6 | v0.0.7 normalized | improvement |
+|---|---:|---:|---|
+| sendMs |675.6|313.6|2.15x faster|
+| syncMs |570.7|296.9|1.92x faster|
+| readMs |1.4|1.0|1.40x faster|
+| totalMs |1247.7|611.6|2.04x faster|
+| sender stateChars |55900|2241|-96.0%|
+| receiver stateChars |57617|2613|-95.5%|
+| sender DB bytes |311296|253952|-18.4%|
+| receiver DB bytes |319488|253952|-20.5%|
+
+Remote validation：
+- `norm_full_r1`：isolated unit121 tests（120 pass/1 skip）+SQLite wave+collab waves240/320加密消息+runtime2 cycles；failures=0 resultFiles89。
+- `norm_large_r1`：5 domains×2 workers×6 directives×10 items；16 initial containers+32 lifecycle executions；failures=0/violations=[]；32 wakes全部delta精确；rootStateChars **10668**（相比`opt_large_r1`41441下降74.3%；messagesInMeta=0）；root table35 rows/manager25 rows/worker9 rows；root DB/key mode600；102.6s。
+- `norm_unit_final`（最终无secondary-index schema）：remote isolated121 tests（120 pass/1 skip）/failures=0；`norm_large_r2`：4 domains×2 workers×4 directives×5 items，13 initial containers+13 lifecycle executions；failures=0/violations=[]；13 wakes全部delta精确；rootStateChars8666；root table20 rows且仅有UNIQUE id autoindex、无多余secondary indexes；71.1s。

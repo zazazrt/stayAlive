@@ -3,6 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from "node:os"
 import path from "node:path"
 import test from "node:test"
+import { DatabaseSync } from "node:sqlite"
 import { CollabError, CollabService } from "../src/collab.ts"
 import { MemoryStore } from "../src/store.ts"
 import { StorageSecurityError } from "../src/storage-security.ts"
@@ -74,13 +75,19 @@ test("collaboration secrets are encrypted at rest, identity survives reopen, and
     assert.match(rawA, /encryptionPrivate/)
     assert.match(rawA, /enc:v1:/)
     assert.match(rawB, /enc:v1:/)
-    assert.ok(!rawA.includes(secretText), "outbound message payload plaintext must not appear in SQLite state")
-    assert.ok(!rawB.includes(secretText), "inbound message payload plaintext must not appear in SQLite state")
+    const rowsAEncrypted = A.store.collabMessagesLoad()
+    const rowsBEncrypted = B.store.collabMessagesLoad()
+    assert.equal(rowsAEncrypted.length, 1)
+    assert.equal(rowsBEncrypted.length, 1)
+    assert.equal(rowsAEncrypted[0].payloadText.startsWith("enc:v1:"), true)
+    assert.equal(rowsBEncrypted[0].payloadText.startsWith("enc:v1:"), true)
+    assert.ok(!rawA.includes(secretText) && !JSON.stringify(rowsAEncrypted).includes(secretText), "outbound message payload plaintext must not appear in SQLite")
+    assert.ok(!rawB.includes(secretText) && !JSON.stringify(rowsBEncrypted).includes(secretText), "inbound message payload plaintext must not appear in SQLite")
 
     // AES-GCM field context binding must reject ciphertext transplant between identity and message fields.
-    const transplantedState = JSON.parse(rawB) as Record<string, any>
-    transplantedState.messages[0].payloadText = transplantedState.identity.signingPrivate
-    B.store.setMeta("collab.state.v1", JSON.stringify(transplantedState))
+    const parsedIdentityState = JSON.parse(rawB) as Record<string, any>
+    const transplantedRows = [{ ...rowsBEncrypted[0], payloadText: parsedIdentityState.identity.signingPrivate }]
+    B.store.collabMessagesReplaceAll(transplantedRows)
     const tamperedService = new CollabService({
       store: B.store,
       nodeName: "transplant-check",
@@ -97,7 +104,7 @@ test("collaboration secrets are encrypted at rest, identity survives reopen, and
         error instanceof CollabError &&
         /secrets could not be unlocked|authentication\/decryption failed/.test(error.message),
     )
-    B.store.setMeta("collab.state.v1", rawB)
+    B.store.collabMessagesReplaceAll(rowsBEncrypted)
     assert.equal(B.service.getMessage(sent.messageId).messageId, sent.messageId)
 
     const keyFileB = `${dbB}.stayalive-key`
@@ -485,34 +492,43 @@ test("large encrypted collaboration fields compress at rest and unchanged cipher
     assert.deepEqual(B.service.getMessage(sentBig.messageId).payload, { text: bigPayload })
 
     const rawAfterRead = B.store.getMeta("collab.state.v1") ?? ""
-    assert.ok(rawAfterRead.includes("enc:v2:"), "large repetitive payload should use authenticated compressed v2 field")
-    assert.ok(!rawAfterRead.includes("COMPRESSION_EVIDENCE_BLOCK"), "payload plaintext must stay encrypted")
-    assert.ok(rawAfterRead.length < bigPayload.length, "compressed encrypted state should be smaller than raw repetitive payload")
-    const parsedBefore = JSON.parse(rawAfterRead) as Record<string, any>
+    const normalizedRowsBefore = B.store.collabMessagesLoad()
     const storedBigBefore = String(
-      parsedBefore.messages.find((message: Record<string, unknown>) => message.id === sentBig.messageId)?.payloadText ?? "",
+      normalizedRowsBefore.find((row) => row.id === sentBig.messageId)?.payloadText ?? "",
     )
+    assert.equal(storedBigBefore.startsWith("enc:v2:"), true, "large repetitive payload should use authenticated compressed v2 field")
+    assert.ok(!rawAfterRead.includes("COMPRESSION_EVIDENCE_BLOCK") && !storedBigBefore.includes("COMPRESSION_EVIDENCE_BLOCK"), "payload plaintext must stay encrypted")
+    assert.ok(storedBigBefore.length < bigPayload.length, "compressed encrypted row should be smaller than raw repetitive payload")
+    const parsedBefore = JSON.parse(rawAfterRead) as Record<string, any>
     const identityBefore = String(parsedBefore.identity.signingPrivate)
-    assert.equal(storedBigBefore.startsWith("enc:v2:"), true)
 
     const sentSmall = A.service.sendMessage({ linkId: link.linkId, type: "message", payload: { text: "second save unchanged big payload" } })
     assert.equal(B.service.syncInbox().processed.length, 1)
     const rawAfterSecondSave = B.store.getMeta("collab.state.v1") ?? ""
     const parsedAfter = JSON.parse(rawAfterSecondSave) as Record<string, any>
+    const normalizedRowsAfter = B.store.collabMessagesLoad()
     assert.equal(
-      parsedAfter.messages.find((message: Record<string, unknown>) => message.id === sentBig.messageId)?.payloadText,
+      normalizedRowsAfter.find((row) => row.id === sentBig.messageId)?.payloadText,
       storedBigBefore,
-      "unchanged message ciphertext must be reused instead of re-encrypted with a fresh IV on every state save",
+      "unchanged message ciphertext must be reused instead of re-encrypted with a fresh IV on every row update",
     )
     assert.equal(
       parsedAfter.identity.signingPrivate,
       identityBefore,
       "unchanged identity private-key ciphertext must also be reused across saves",
     )
-    assert.ok(rawAfterSecondSave.includes("enc:v2:"))
+    assert.equal(
+      normalizedRowsAfter.find((row) => row.id === sentBig.messageId)?.payloadText.startsWith("enc:v2:"),
+      true,
+    )
     assert.ok(
-      parsedAfter.messages.some((message: Record<string, unknown>) => message.id === sentSmall.messageId),
+      normalizedRowsAfter.some((row) => row.id === sentSmall.messageId && row.payloadText.startsWith("enc:v1:")),
       "new message must still be persisted alongside reused ciphertext",
+    )
+    assert.equal(
+      parsedAfter.messageRevision,
+      parsedBefore.messageRevision + 1,
+      "normalized message-table writes must advance revision so other processes reload status/message updates",
     )
 
     B.store.close()
@@ -525,6 +541,129 @@ test("large encrypted collaboration fields compress at rest and unchanged cipher
   } finally {
     reopened?.store.close()
     try {
+      A?.store.close()
+      B?.store.close()
+    } catch {}
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+
+test("legacy blob collaboration messages migrate atomically into normalized table and remain decryptable", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "stayalive-security-legacy-migrate-"))
+  const dbA = path.join(dir, "legacy-a.db")
+  const dbB = path.join(dir, "legacy-b.db")
+  const mailboxDir = path.join(dir, "mailbox")
+  let A: ReturnType<typeof fileNode> | undefined
+  let B: ReturnType<typeof fileNode> | undefined
+  let reopened: ReturnType<typeof fileNode> | undefined
+  try {
+    A = fileNode(dbA, "legacy-a", mailboxDir)
+    B = fileNode(dbB, "legacy-b", mailboxDir)
+    const invite = A.service.createInvite({ mode: "collab", requestedCapabilities: ["message.send"], offeredCapabilities: ["message.send"] })
+    const pending = B.service.acceptInvite(invite.token)
+    const auth = B.service.authorizeInvite(pending.inviteId, { approve: true })
+    const link = A.service.completeInvite(auth.responseToken)
+    const secretText = "LEGACY_BLOB_MESSAGE_MIGRATION_9173"
+    const sent = A.service.sendMessage({ linkId: link.linkId, type: "message", payload: { text: secretText } })
+    assert.equal(B.service.syncInbox().processed.length, 1)
+    assert.deepEqual(B.service.getMessage(sent.messageId).payload, { text: secretText })
+    const normalizedRows = B.store.collabMessagesLoad()
+    assert.equal(normalizedRows.length, 1)
+    const rawMeta = JSON.parse(B.store.getMeta("collab.state.v1") ?? "{}") as Record<string, any>
+    rawMeta.messages = normalizedRows.map((row) => ({
+      id: row.id,
+      linkId: row.linkId,
+      peerNodeId: row.peerNodeId,
+      direction: row.direction,
+      seq: row.seq,
+      type: row.type,
+      payloadText: row.payloadText,
+      sentAt: row.sentAt,
+      receivedAt: row.receivedAt,
+      status: row.status,
+      note: row.note,
+      threadId: row.threadId,
+      replyTo: row.replyTo,
+      ...(row.autoDeliveryPending ? { autoDeliveryPending: true } : {}),
+    }))
+    delete rawMeta.messageRevision
+    B.store.close()
+    B = undefined
+    const raw = new DatabaseSync(dbB)
+    try {
+      raw.prepare("UPDATE meta SET value = ? WHERE key = 'collab.state.v1'").run(JSON.stringify(rawMeta))
+      raw.prepare("DELETE FROM meta WHERE key = 'collab.messages.normalized.v1'").run()
+      raw.exec("DELETE FROM collab_messages")
+    } finally {
+      raw.close()
+    }
+    reopened = fileNode(dbB, "legacy-b-legacy-read", mailboxDir)
+    assert.deepEqual(reopened.service.getMessage(sent.messageId, "processed", "legacy migration trigger").payload, { text: secretText })
+    assert.equal(reopened.service.listMessages({ limit: 10 }).length, 1)
+    reopened.store.close()
+    reopened = undefined
+    const migratedRows = new MemoryStore(dbB)
+    assert.equal(migratedRows.collabMessagesLoad().length, 1)
+    assert.equal(migratedRows.collabMessagesLoad()[0].payloadText.startsWith("enc:"), true)
+    assert.equal(migratedRows.getMeta("collab.messages.normalized.v1"), "1")
+    const migratedMeta = JSON.parse(migratedRows.getMeta("collab.state.v1") ?? "{}") as Record<string, any>
+    assert.deepEqual(migratedMeta.messages, [], "normalized state blob must no longer duplicate message history")
+    migratedRows.close()
+    reopened = fileNode(dbB, "legacy-b-final", mailboxDir)
+    assert.deepEqual(reopened.service.getMessage(sent.messageId).payload, { text: secretText })
+  } finally {
+    reopened?.store.close()
+    try {
+      A?.store.close()
+      B?.store.close()
+    } catch {}
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("normalized message table advances revision so another process reloads status changes", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "stayalive-security-revision-reload-"))
+  const dbA = path.join(dir, "rev-a.db")
+  const dbB = path.join(dir, "rev-b.db")
+  const mailboxDir = path.join(dir, "mailbox")
+  let A: ReturnType<typeof fileNode> | undefined
+  let B: ReturnType<typeof fileNode> | undefined
+  let observerStore: MemoryStore | undefined
+  try {
+    A = fileNode(dbA, "rev-a", mailboxDir)
+    B = fileNode(dbB, "rev-b", mailboxDir)
+    const invite = A.service.createInvite({ mode: "collab", requestedCapabilities: ["message.send"], offeredCapabilities: ["message.send"] })
+    const pending = B.service.acceptInvite(invite.token)
+    const auth = B.service.authorizeInvite(pending.inviteId, { approve: true })
+    const link = A.service.completeInvite(auth.responseToken)
+    const sent = A.service.sendMessage({ linkId: link.linkId, type: "message", payload: { text: "pending before observer reads" } })
+    assert.equal(B.service.syncInbox().processed.length, 1)
+    observerStore = new MemoryStore(dbB)
+    const observer = new CollabService({
+      store: observerStore,
+      nodeName: "observer",
+      mailboxDir,
+      maxDepth: 4,
+      maxMessages: 60,
+      maxLinks: 20,
+      inviteTtlMs: 60_000,
+      maxEnvelopeChars: 65536,
+    })
+    assert.equal(observer.listMessages({ status: "pending", limit: 10 }).some((message) => message.messageId === sent.messageId), true)
+    assert.equal(B.service.getMessage(sent.messageId).status, "read")
+    assert.equal(
+      observer.listMessages({ status: "read", limit: 10 }).some((message) => message.messageId === sent.messageId),
+      true,
+      "observer must reload normalized message row changes after revision advance",
+    )
+    assert.equal(
+      observer.listMessages({ status: "pending", limit: 10 }).some((message) => message.messageId === sent.messageId),
+      false,
+    )
+  } finally {
+    try {
+      observerStore?.close()
       A?.store.close()
       B?.store.close()
     } catch {}
